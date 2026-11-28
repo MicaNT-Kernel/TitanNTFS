@@ -734,9 +734,7 @@ public:
     static NTSTATUS CbFlush(FSP_FILE_SYSTEM* FileSystem, PVOID FileContext, FSP_FSCTL_FILE_INFO* FileInfo) {
         auto* session = reinterpret_cast<WinFspMountSession*>(FileSystem->UserContext);
         if (!session || !session->fs_) return STATUS_ACCESS_DENIED;
-        if (auto dev = session->fs_->getDevice()) {
-            dev->flush();
-        }
+        session->fs_->flush();
         if (FileContext && FileInfo) {
             auto* ctx = reinterpret_cast<NtfsFileContext*>(FileContext);
             session->populateFileInfo(ctx->getBasePath(), ctx->streamName, FileInfo);

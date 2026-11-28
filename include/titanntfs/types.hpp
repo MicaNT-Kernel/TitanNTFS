@@ -167,6 +167,7 @@ struct MftRecordHeader {
     uint16_t alignPad{0};
     uint32_t recordNumber{0};
 };
+static_assert(sizeof(MftRecordHeader) == 48, "MftRecordHeader must be 48 bytes");
 
 /**
  * @brief Common Header for all NTFS Attributes.
@@ -180,6 +181,7 @@ struct AttributeHeader {
     uint16_t flags{0};
     uint16_t attributeId{0};
 };
+static_assert(sizeof(AttributeHeader) == 16, "AttributeHeader must be 16 bytes");
 
 /**
  * @brief Resident Attribute Specifics.
@@ -190,6 +192,7 @@ struct ResidentAttributeHeader : AttributeHeader {
     uint8_t  indexedFlag{0};
     uint8_t  reserved{0};
 };
+static_assert(sizeof(ResidentAttributeHeader) == 24, "ResidentAttributeHeader must be 24 bytes");
 
 /**
  * @brief Non-Resident Attribute Specifics.
@@ -204,6 +207,158 @@ struct NonResidentAttributeHeader : AttributeHeader {
     uint64_t dataSize{0};
     uint64_t initializedSize{0};
 };
+static_assert(sizeof(NonResidentAttributeHeader) == 64, "NonResidentAttributeHeader must be 64 bytes");
+
+/**
+ * @brief MBR Partition Table structures (for partitioned disk image mounting).
+ */
+struct MbrPartitionEntry {
+    uint8_t  bootIndicator{0};
+    uint8_t  startChs[3]{0};
+    uint8_t  partitionType{0};
+    uint8_t  endChs[3]{0};
+    uint32_t startingLba{0};
+    uint32_t sectorCount{0};
+};
+static_assert(sizeof(MbrPartitionEntry) == 16, "MbrPartitionEntry must be 16 bytes");
+
+struct MbrSector {
+    uint8_t           bootCode[446]{0};
+    MbrPartitionEntry partitions[4]{};
+    uint16_t          signature{0};
+};
+static_assert(sizeof(MbrSector) == 512, "MbrSector must be 512 bytes");
+
+/**
+ * @brief UEFI GPT Header & Partition Entry structures.
+ */
+inline constexpr uint64_t GPT_HEADER_SIGNATURE = 0x5452415020494645ULL; // "EFI PART"
+
+struct GptHeader {
+    uint64_t signature{0};
+    uint32_t revision{0};
+    uint32_t headerSize{0};
+    uint32_t headerCrc32{0};
+    uint32_t reserved{0};
+    uint64_t myLba{0};
+    uint64_t alternateLba{0};
+    uint64_t firstUsableLba{0};
+    uint64_t lastUsableLba{0};
+    uint8_t  diskGuid[16]{0};
+    uint64_t partitionEntryLba{0};
+    uint32_t numPartitionEntries{0};
+    uint32_t sizeOfPartitionEntry{0};
+    uint32_t partitionEntryArrayCrc32{0};
+};
+static_assert(sizeof(GptHeader) == 92, "GptHeader must be 92 bytes");
+
+struct GptPartitionEntry {
+    uint8_t  partitionTypeGuid[16]{0};
+    uint8_t  uniquePartitionGuid[16]{0};
+    uint64_t startingLba{0};
+    uint64_t endingLba{0};
+    uint64_t attributes{0};
+    uint16_t partitionName[36]{0};
+};
+static_assert(sizeof(GptPartitionEntry) == 128, "GptPartitionEntry must be 128 bytes");
+
+/**
+ * @brief $STANDARD_INFORMATION (0x10) Attribute Payload (NTFS 3.1 base 48 bytes).
+ */
+struct StandardInformationAttr {
+    uint64_t creationTime{0};
+    uint64_t modificationTime{0};
+    uint64_t mftChangeTime{0};
+    uint64_t lastAccessTime{0};
+    uint32_t dosAttributes{0};
+    uint32_t maxVersions{0};
+    uint32_t versionNumber{0};
+    uint32_t classId{0};
+};
+static_assert(sizeof(StandardInformationAttr) == 48, "StandardInformationAttr must be 48 bytes");
+
+/**
+ * @brief $FILE_NAME (0x30) Attribute Fixed Header (followed by nameLength UTF-16LE code units).
+ */
+struct FileNameAttrHeader {
+    uint64_t parentDirectory{0}; // Low 48 bits = parent MFT record #, high 16 bits = sequence #
+    uint64_t creationTime{0};
+    uint64_t modificationTime{0};
+    uint64_t mftChangeTime{0};
+    uint64_t lastAccessTime{0};
+    uint64_t allocatedSize{0};
+    uint64_t realSize{0};
+    uint32_t fileAttributes{0};
+    uint32_t reparseTag{0};
+    uint8_t  nameLength{0};      // UTF-16LE code units
+    uint8_t  nameNamespace{3};   // 0=POSIX, 1=Win32, 2=DOS, 3=Win32+DOS
+};
+static_assert(sizeof(FileNameAttrHeader) == 66, "FileNameAttrHeader must be 66 bytes");
+
+/**
+ * @brief $VOLUME_INFORMATION (0x70) Attribute Payload.
+ */
+struct VolumeInformationAttr {
+    uint64_t reserved{0};
+    uint8_t  majorVersion{3};
+    uint8_t  minorVersion{1};
+    uint16_t flags{0};
+};
+static_assert(sizeof(VolumeInformationAttr) == 12, "VolumeInformationAttr must be 12 bytes");
+
+/**
+ * @brief NTFS Directory B-Tree Index Header ($INDEX_ROOT & INDX Blocks).
+ */
+struct IndexHeader {
+    uint32_t entriesOffset{16};
+    uint32_t totalEntriesSize{0};
+    uint32_t allocatedSize{0};
+    uint8_t  flags{0}; // 0x01 = has sub-nodes ($INDEX_ALLOCATION)
+    uint8_t  padding[3]{0};
+};
+static_assert(sizeof(IndexHeader) == 16, "IndexHeader must be 16 bytes");
+
+/**
+ * @brief $INDEX_ROOT (0x90) Attribute Payload Header.
+ */
+struct IndexRootAttr {
+    uint32_t    indexedAttrType{ATTR_FILE_NAME};
+    uint32_t    collationRule{1}; // COLLATION_FILENAME
+    uint32_t    indexBlockSize{4096};
+    int8_t      clustersPerIndexBlock{1};
+    uint8_t     padding[3]{0};
+    IndexHeader indexHeader{};
+};
+static_assert(sizeof(IndexRootAttr) == 32, "IndexRootAttr must be 32 bytes");
+
+/**
+ * @brief Directory Index Entry Header (followed by keyLength bytes of FileNameAttr).
+ */
+struct IndexEntryHeader {
+    uint64_t fileReference{0}; // Low 48 bits = child MFT record #
+    uint16_t entryLength{0};
+    uint16_t keyLength{0};
+    uint32_t flags{0};         // 0x01 = has sub-node VCN, 0x02 = last entry
+};
+static_assert(sizeof(IndexEntryHeader) == 16, "IndexEntryHeader must be 16 bytes");
+
+/**
+ * @brief $INDEX_ALLOCATION (0xA0) INDX Block Header (4096-byte USA-protected index node).
+ */
+struct IndxBlockHeader {
+    uint32_t    magic{NTFS_INDX_SIGNATURE}; // "INDX"
+    uint16_t    usaOffset{40};
+    uint16_t    usaCount{9};
+    uint64_t    lsn{0};
+    uint64_t    indexBlockVcn{0};
+    IndexHeader indexHeader{};
+};
+static_assert(sizeof(IndxBlockHeader) == 40, "IndxBlockHeader must be 40 bytes");
+
+inline constexpr uint32_t NTFS_FILE_ATTR_DIRECTORY_INDEX = 0x10000000u;
+inline constexpr uint32_t NTFS_INDEX_ENTRY_NODE          = 0x00000001u;
+inline constexpr uint32_t NTFS_INDEX_ENTRY_END           = 0x00000002u;
+inline constexpr uint64_t NTFS_DEFAULT_FILETIME          = 133769000000000000ULL;
 
 #pragma pack(pop)
 

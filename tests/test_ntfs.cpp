@@ -10,6 +10,8 @@
 #include <string>
 #include <cstring>
 #include <climits>
+#include <fstream>
+#include <filesystem>
 
 #define ASSERT_TRUE(cond, msg) \
     do { \
@@ -519,6 +521,396 @@ void Test_Hardening_Regressions() {
     std::cout << "    [PASS] All TitanNTFS P0/P1 hardening regressions verified\n";
 }
 
+void Test_RunList_Encoding_RoundTrip() {
+    std::cout << "[*] Running Test_RunList_Encoding_RoundTrip...\n";
+    std::vector<titanntfs::DataRun> input = {
+        {100, 12},
+        {50000, 300},
+        {-1, 7},        // sparse run
+        {250, 4},       // negative LCN delta (-49750)
+        {1000000, 1}    // positive multi-byte LCN delta
+    };
+    std::vector<uint8_t> encoded;
+    ASSERT_TRUE(titanntfs::RunListEngine::encodeRunList(input, encoded), "encodeRunList must succeed");
+    ASSERT_TRUE(!encoded.empty() && encoded.back() == 0x00, "encoded runlist must terminate with 0x00");
+
+    std::vector<titanntfs::DataRun> decoded;
+    ASSERT_TRUE(titanntfs::RunListEngine::parseRunList(encoded.data(), encoded.size(), decoded),
+                "parseRunList must decode encoded runs");
+    ASSERT_EQ(decoded.size(), input.size(), "decoded run count must match");
+    for (size_t i = 0; i < input.size(); ++i) {
+        ASSERT_EQ(decoded[i].lcnOffset, input[i].lcnOffset, "decoded LCN offset must match");
+        ASSERT_EQ(decoded[i].clusterCount, input[i].clusterCount, "decoded clusterCount must match");
+    }
+    std::cout << "    [PASS] RunListEngine encode/decode round-trip verified\n";
+}
+
+void Test_Cold_Remount_Persistence() {
+    std::cout << "[*] Running Test_Cold_Remount_Persistence...\n";
+
+    // Deterministic large payloads (> 16 KiB non-resident & > 8 KiB non-resident ADS)
+    std::vector<uint8_t> largeFileData(24576);
+    for (size_t i = 0; i < largeFileData.size(); ++i) {
+        largeFileData[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+    }
+    std::vector<uint8_t> largeAdsData(12288);
+    for (size_t i = 0; i < largeAdsData.size(); ++i) {
+        largeAdsData[i] = static_cast<uint8_t>((i * 73u + 91u) & 0xFFu);
+    }
+    const std::string residentText = "Resident small file persisted cleanly on NTFS 3.1!";
+    const std::string zoneAdsText = "[ZoneTransfer]\r\nZoneId=3\r\n";
+    const std::string overwrittenText = "Overwritten short payload replacing large non-resident file.";
+
+    // 1. Cold-remount over MemoryBlockDevice
+    auto dev = std::make_shared<titanntfs::MemoryBlockDevice>("PersistRamDisk", 32768, 512); // 16 MiB
+    {
+        titanntfs::NtfsFileSystem fs;
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.format(*dev, 4096, L"PERSIST_VOL")), "format must succeed");
+
+        // Verify real NTFS 3.1 Boot Sector + Backup Boot Sector on disk
+        const auto& raw = dev->getRawStorage();
+        ASSERT_EQ(std::memcmp(raw.data() + 3, "NTFS    ", 8), 0, "Sector 0 OEM must be NTFS");
+        ASSERT_EQ(std::memcmp(raw.data(), raw.data() + (32767ULL * 512ULL), 512), 0,
+                  "Backup boot sector at last sector must match Sector 0");
+
+        // Create nested directories + large directory (18 files -> forces $INDEX_ALLOCATION INDX blocks)
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.createDirectory(L"\\Docs")), "create \\Docs");
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.createDirectory(L"\\Docs\\Reports")), "create \\Docs\\Reports");
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.createDirectory(L"\\Archive")), "create \\Archive");
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.createDirectory(L"\\LargeDir")), "create \\LargeDir");
+
+        for (int i = 0; i < 18; ++i) {
+            std::wstring p = L"\\LargeDir\\entry_" + std::to_wstring(i) + L".txt";
+            std::string body = "LargeDir item #" + std::to_string(i);
+            size_t w = 0;
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.writeFile(p, L"", 0,
+                {reinterpret_cast<const uint8_t*>(body.data()), body.size()}, w)), "write LargeDir file");
+        }
+
+        // Write resident small file + resident & large non-resident ADS
+        size_t written = 0;
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.writeFile(L"\\Docs\\note.txt", L"", 0,
+            {reinterpret_cast<const uint8_t*>(residentText.data()), residentText.size()}, written)),
+            "write resident file");
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.writeFile(L"\\Docs\\note.txt", L":Zone.Identifier", 0,
+            {reinterpret_cast<const uint8_t*>(zoneAdsText.data()), zoneAdsText.size()}, written)),
+            "write resident ADS");
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.writeFile(L"\\Docs\\note.txt", L":BigStream", 0,
+            largeAdsData, written)), "write non-resident 12KB ADS");
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.writeFile(L"\\Docs\\note.txt", L":TempStream", 0,
+            {reinterpret_cast<const uint8_t*>(zoneAdsText.data()), zoneAdsText.size()}, written)),
+            "write temp ADS");
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.deleteStream(L"\\Docs\\note.txt", L":TempStream")),
+            "delete temp ADS");
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.setFileAttributes(L"\\Docs\\note.txt", 0x01 /* READONLY */)),
+            "set READONLY attribute");
+
+        // Write large 24 KiB non-resident file
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.writeFile(L"\\Docs\\Reports\\payload.bin", L"", 0,
+            largeFileData, written)), "write 24KB non-resident file");
+
+        // Write a large file, overwrite it with small content, and delete another large file to verify $Bitmap reclamation
+        const uint64_t allocBeforeTemp = fs.getAllocatedClusterCount();
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.writeFile(L"\\doomed.bin", L"", 0, largeFileData, written)),
+            "write doomed.bin");
+        const uint64_t allocWithTemp = fs.getAllocatedClusterCount();
+        ASSERT_EQ(allocWithTemp, allocBeforeTemp + 6u, "24KB file must allocate exactly 6 clusters in $Bitmap");
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.deleteFile(L"\\doomed.bin")), "delete doomed.bin");
+        ASSERT_EQ(fs.getAllocatedClusterCount(), allocBeforeTemp,
+                  "deleting doomed.bin must reclaim all 6 clusters in $Bitmap");
+
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.writeFile(L"\\overwrite.bin", L"", 0, largeFileData, written)),
+            "write initial overwrite.bin");
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.setFileSize(L"\\overwrite.bin", 0)), "truncate overwrite.bin");
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.writeFile(L"\\overwrite.bin", L"", 0,
+            {reinterpret_cast<const uint8_t*>(overwrittenText.data()), overwrittenText.size()}, written)),
+            "overwrite with short data");
+
+        // Rename/move file across directories and rename a directory
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.createFile(L"\\Docs\\move_me.txt", 0x20, 0)), "create move_me.txt");
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.writeFile(L"\\Docs\\move_me.txt", L"", 0,
+            {reinterpret_cast<const uint8_t*>("MOVED_OK"), 8}, written)), "write move_me.txt");
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.renameFile(L"\\Docs\\move_me.txt", L"\\Archive\\moved.txt", false)),
+            "move file across directories");
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.renameFile(L"\\Docs\\Reports", L"\\Docs\\FinalReports", false)),
+            "rename nested directory");
+
+        // Update volume label on disk ($Volume #3)
+        fs.setVolumeLabel(L"RENAMED_VOL");
+        fs.unmount();
+    } // Old NtfsFileSystem completely destroyed!
+
+    // Brand-new NtfsFileSystem instance cold-mounts from raw disk bytes ONLY
+    {
+        titanntfs::NtfsFileSystem fs2;
+        ASSERT_TRUE(titanntfs::IsSuccess(fs2.mount(dev)), "cold mount must succeed");
+        ASSERT_TRUE(fs2.getVolumeLabel() == L"RENAMED_VOL", "volume label must persist from $Volume #3");
+
+        // Verify deleted file & old paths are gone
+        ASSERT_TRUE(!fs2.fileExists(L"\\doomed.bin"), "deleted file must remain absent after remount");
+        ASSERT_TRUE(!fs2.fileExists(L"\\Docs\\move_me.txt"), "old moved file path must be absent");
+        ASSERT_TRUE(!fs2.fileExists(L"\\Docs\\Reports"), "old directory name must be absent");
+
+        // Verify resident file + attributes + both surviving ADS streams (resident & 12 KiB non-resident)
+        titanntfs::NtfsFileRecord noteRec;
+        ASSERT_TRUE(fs2.getFileRecord(L"\\Docs\\note.txt", noteRec), "note.txt must exist after remount");
+        ASSERT_EQ(noteRec.attributes, 0x01u, "READONLY attribute must persist");
+        std::vector<uint8_t> buf(residentText.size(), 0);
+        size_t bytesRead = 0;
+        ASSERT_TRUE(titanntfs::IsSuccess(fs2.readFile(L"\\Docs\\note.txt", L"", 0, buf, bytesRead)), "read note.txt");
+        ASSERT_EQ(std::string(buf.begin(), buf.end()), residentText, "resident file bytes must match");
+
+        std::vector<std::wstring> streams;
+        ASSERT_TRUE(fs2.listStreams(L"\\Docs\\note.txt", streams), "listStreams after remount");
+        ASSERT_EQ(streams.size(), 2u, "exactly 2 surviving ADS streams must persist");
+
+        std::vector<uint8_t> zoneRead(zoneAdsText.size(), 0);
+        ASSERT_TRUE(titanntfs::IsSuccess(fs2.readFile(L"\\Docs\\note.txt", L":Zone.Identifier", 0, zoneRead, bytesRead)),
+                    "read :Zone.Identifier after remount");
+        ASSERT_EQ(std::string(zoneRead.begin(), zoneRead.end()), zoneAdsText, "resident ADS bytes must match");
+
+        std::vector<uint8_t> bigAdsRead(largeAdsData.size(), 0);
+        ASSERT_TRUE(titanntfs::IsSuccess(fs2.readFile(L"\\Docs\\note.txt", L":BigStream", 0, bigAdsRead, bytesRead)),
+                    "read :BigStream after remount");
+        ASSERT_EQ(bytesRead, largeAdsData.size(), "non-resident ADS length must match");
+        ASSERT_TRUE(bigAdsRead == largeAdsData, "non-resident 12KB ADS bytes must match bit-for-bit");
+
+        // Verify 24 KiB non-resident file inside renamed directory
+        std::vector<uint8_t> bigRead(largeFileData.size(), 0);
+        ASSERT_TRUE(titanntfs::IsSuccess(fs2.readFile(L"\\Docs\\FinalReports\\payload.bin", L"", 0, bigRead, bytesRead)),
+                    "read 24KB file from renamed directory");
+        ASSERT_EQ(bytesRead, largeFileData.size(), "24KB file length must match");
+        ASSERT_TRUE(bigRead == largeFileData, "24KB non-resident file bytes must match bit-for-bit");
+
+        // Verify overwritten file
+        std::vector<uint8_t> ovRead(overwrittenText.size(), 0);
+        ASSERT_TRUE(titanntfs::IsSuccess(fs2.readFile(L"\\overwrite.bin", L"", 0, ovRead, bytesRead)),
+                    "read overwritten file");
+        ASSERT_EQ(bytesRead, overwrittenText.size(), "overwritten file size must match");
+        ASSERT_EQ(std::string(ovRead.begin(), ovRead.end()), overwrittenText, "overwritten file content must match");
+
+        // Verify moved file
+        std::vector<uint8_t> mvRead(8, 0);
+        ASSERT_TRUE(titanntfs::IsSuccess(fs2.readFile(L"\\Archive\\moved.txt", L"", 0, mvRead, bytesRead)),
+                    "read moved file");
+        ASSERT_EQ(std::string(mvRead.begin(), mvRead.end()), std::string("MOVED_OK"), "moved file bytes must match");
+
+        // Verify large directory ($INDEX_ALLOCATION INDX blocks) recovered all 18 files
+        std::vector<titanntfs::NtfsFileRecord> largeEntries;
+        ASSERT_TRUE(fs2.listDirectory(L"\\LargeDir", largeEntries), "listDirectory on LargeDir must succeed");
+        ASSERT_EQ(largeEntries.size(), 18u, "all 18 files in LargeDir ($INDEX_ALLOCATION) must survive remount");
+        for (int i = 0; i < 18; ++i) {
+            std::wstring p = L"\\LargeDir\\entry_" + std::to_wstring(i) + L".txt";
+            std::string expected = "LargeDir item #" + std::to_string(i);
+            std::vector<uint8_t> eb(expected.size(), 0);
+            ASSERT_TRUE(titanntfs::IsSuccess(fs2.readFile(p, L"", 0, eb, bytesRead)), "read LargeDir entry");
+            ASSERT_EQ(std::string(eb.begin(), eb.end()), expected, "LargeDir entry bytes must match");
+        }
+
+        // Scrub cold-mounted volume: must be 100% clean
+        std::vector<uint64_t> corrupted;
+        fs2.scrubMftRecords(corrupted, false);
+        ASSERT_TRUE(corrupted.empty(), "cold-mounted volume must have 0 MFT corruptions");
+    }
+
+    // 2. Also verify real FileBlockDevice cold remount on host disk
+    {
+        auto tmpPath = std::filesystem::temp_directory_path() / "titanntfs_cold_remount_test.img";
+        std::error_code ec;
+        std::filesystem::remove(tmpPath, ec);
+        {
+            auto fdev = std::make_shared<titanntfs::FileBlockDevice>("FileDisk", tmpPath.string(), 512, 8ULL * 1024 * 1024);
+            ASSERT_TRUE(fdev->isOnline(), "temp FileBlockDevice must open");
+            titanntfs::NtfsFileSystem fs;
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.format(*fdev, 4096, L"DISK_FILE")), "format FileBlockDevice");
+            size_t w = 0;
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.writeFile(L"\\persisted.bin", L"", 0, largeFileData, w)),
+                        "write 24KB to FileBlockDevice");
+            fs.unmount();
+        }
+        {
+            auto fdev2 = std::make_shared<titanntfs::FileBlockDevice>("FileDisk2", tmpPath.string(), 512);
+            ASSERT_TRUE(fdev2->isOnline(), "reopen temp FileBlockDevice");
+            titanntfs::NtfsFileSystem fs2;
+            ASSERT_TRUE(titanntfs::IsSuccess(fs2.mount(fdev2)), "cold mount FileBlockDevice");
+            ASSERT_TRUE(fs2.getVolumeLabel() == L"DISK_FILE", "FileBlockDevice volume label must persist");
+            std::vector<uint8_t> rb(largeFileData.size(), 0);
+            size_t r = 0;
+            ASSERT_TRUE(titanntfs::IsSuccess(fs2.readFile(L"\\persisted.bin", L"", 0, rb, r)), "read from FileBlockDevice");
+            ASSERT_EQ(r, largeFileData.size(), "FileBlockDevice read size must match");
+            ASSERT_TRUE(rb == largeFileData, "FileBlockDevice bytes must match bit-for-bit");
+            fs2.unmount();
+        }
+        std::filesystem::remove(tmpPath, ec);
+    }
+
+    std::cout << "    [PASS] Cold-remount persistence (resident, non-resident, ADS, INDX, bitmap, FileBlockDevice) verified\n";
+}
+
+void Test_OnDisk_BitRot_Scrub_And_MftMirr_Repair() {
+    std::cout << "[*] Running Test_OnDisk_BitRot_Scrub_And_MftMirr_Repair...\n";
+    auto dev = std::make_shared<titanntfs::MemoryBlockDevice>("BitRotDisk", 32768, 512);
+    uint64_t mftStartByte = 0;
+    {
+        titanntfs::NtfsFileSystem fs;
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.format(*dev, 4096, L"HEAL_VOL")), "format must succeed");
+        mftStartByte = fs.getMftStartLcn() * fs.getClusterSize();
+        size_t w = 0;
+        const std::string data = "important payload";
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.writeFile(L"\\alpha.bin", L"", 0,
+            {reinterpret_cast<const uint8_t*>(data.data()), data.size()}, w)), "create alpha.bin");
+        fs.unmount();
+    }
+
+    // Directly corrupt USA tail words of MFT #3 ($Volume) AND MFT #16 (\alpha.bin) in raw backing storage!
+    auto& raw = dev->getRawStorage();
+    const size_t rec3Tail = static_cast<size_t>(mftStartByte + 3u * titanntfs::MFT_RECORD_SIZE + 1022u);
+    const size_t rec16Tail = static_cast<size_t>(mftStartByte + 16u * titanntfs::MFT_RECORD_SIZE + 1022u);
+    raw[rec3Tail] ^= 0xFFu;
+    raw[rec16Tail] ^= 0xAAu;
+
+    {
+        titanntfs::NtfsFileSystem fs;
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.mount(dev)), "mount must succeed with $MFTMirr fallback for #3");
+        std::vector<uint64_t> corrupted;
+        fs.scrubMftRecords(corrupted, false);
+        ASSERT_TRUE(std::find(corrupted.begin(), corrupted.end(), 3u) != corrupted.end(),
+                    "scrubMftRecords must detect real disk USA corruption on MFT #3");
+        ASSERT_TRUE(std::find(corrupted.begin(), corrupted.end(), 16u) != corrupted.end(),
+                    "scrubMftRecords must detect real disk USA corruption on MFT #16");
+
+        // Repair: MFT #3 must be restored from $MFTMirr directly on disk!
+        fs.scrubMftRecords(corrupted, true);
+        ASSERT_TRUE(std::find(corrupted.begin(), corrupted.end(), 3u) != corrupted.end(),
+                    "repair must report MFT #3");
+        fs.unmount();
+    }
+
+    // Cold-remount and verify MFT #3 is now completely healthy on disk with intact label!
+    {
+        titanntfs::NtfsFileSystem fs;
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.mount(dev)), "remount after $MFTMirr repair must succeed");
+        ASSERT_TRUE(fs.getVolumeLabel() == L"HEAL_VOL", "$Volume label must be intact after $MFTMirr repair");
+        std::vector<uint64_t> corrupted;
+        fs.scrubMftRecords(corrupted, false);
+        ASSERT_TRUE(std::find(corrupted.begin(), corrupted.end(), 3u) == corrupted.end(),
+                    "MFT #3 must be 100% clean on disk after $MFTMirr restoration");
+    }
+
+    std::cout << "    [PASS] Real on-disk bit-rot detection and $MFTMirr self-healing verified\n";
+}
+
+void Test_Gpt_And_MicaNT_Interop() {
+    std::cout << "[*] Running Test_Gpt_And_MicaNT_Interop...\n";
+
+    // 1. Self-contained Protective MBR + GPT + NTFS 3.1 partition disk image test
+    {
+        constexpr uint64_t partStartLba = 2048;
+        constexpr uint64_t partSectors = 16384; // 8 MiB NTFS partition
+        constexpr uint64_t diskSectors = partStartLba + partSectors + 64;
+
+        // Format a standalone NTFS partition first
+        auto partDev = std::make_shared<titanntfs::MemoryBlockDevice>("PartSlice", partSectors, 512);
+        {
+            titanntfs::NtfsFileSystem pfs;
+            ASSERT_TRUE(titanntfs::IsSuccess(pfs.format(*partDev, 4096, L"GPT_NTFS")), "format partition slice");
+            ASSERT_TRUE(titanntfs::IsSuccess(pfs.createDirectory(L"\\MicaNT")), "create \\MicaNT");
+            size_t w = 0;
+            const std::string ini = "[Boot]\r\nOS=TitanNTFS\r\n";
+            ASSERT_TRUE(titanntfs::IsSuccess(pfs.writeFile(L"\\MicaNT\\system.ini", L"", 0,
+                {reinterpret_cast<const uint8_t*>(ini.data()), ini.size()}, w)), "write system.ini");
+            pfs.unmount();
+        }
+
+        // Embed into a full GPT disk image (Protective MBR at LBA 0, GPT Header at LBA 1, Entries at LBA 2)
+        auto diskDev = std::make_shared<titanntfs::MemoryBlockDevice>("GptDisk", diskSectors, 512);
+        auto& diskRaw = diskDev->getRawStorage();
+
+        titanntfs::MbrSector pmbr{};
+        pmbr.partitions[0].partitionType = 0xEE;
+        pmbr.partitions[0].startingLba = 1;
+        pmbr.partitions[0].sectorCount = static_cast<uint32_t>(diskSectors - 1);
+        pmbr.signature = 0xAA55;
+        std::memcpy(diskRaw.data(), &pmbr, sizeof(pmbr));
+
+        titanntfs::GptHeader gpt{};
+        gpt.signature = titanntfs::GPT_HEADER_SIGNATURE;
+        gpt.revision = 0x00010000u;
+        gpt.headerSize = sizeof(titanntfs::GptHeader);
+        gpt.myLba = 1;
+        gpt.alternateLba = diskSectors - 1;
+        gpt.firstUsableLba = 34;
+        gpt.lastUsableLba = diskSectors - 34;
+        gpt.partitionEntryLba = 2;
+        gpt.numPartitionEntries = 128;
+        gpt.sizeOfPartitionEntry = sizeof(titanntfs::GptPartitionEntry);
+        std::memcpy(diskRaw.data() + 512, &gpt, sizeof(gpt));
+
+        titanntfs::GptPartitionEntry pe{};
+        pe.startingLba = partStartLba;
+        pe.endingLba = partStartLba + partSectors - 1;
+        std::memcpy(diskRaw.data() + 2 * 512, &pe, sizeof(pe));
+
+        // Copy formatted NTFS partition into LBA 2048
+        const auto& partRaw = partDev->getRawStorage();
+        std::memcpy(diskRaw.data() + partStartLba * 512, partRaw.data(), partRaw.size());
+
+        // Mount the WHOLE GPT disk directly with NtfsFileSystem::mount()
+        titanntfs::NtfsFileSystem gfs;
+        ASSERT_TRUE(titanntfs::IsSuccess(gfs.mount(diskDev)), "mounting GPT-partitioned NTFS disk must succeed");
+        ASSERT_EQ(gfs.getPartitionLba(), partStartLba, "detected GPT partition LBA must be 2048");
+        ASSERT_TRUE(gfs.getVolumeLabel() == L"GPT_NTFS", "GPT NTFS volume label must match");
+        std::vector<uint8_t> rb(64, 0);
+        size_t bytesRead = 0;
+        ASSERT_TRUE(titanntfs::IsSuccess(gfs.readFile(L"\\MicaNT\\system.ini", L"", 0, rb, bytesRead)),
+                    "read \\MicaNT\\system.ini from GPT disk");
+        ASSERT_EQ(std::string(rb.begin(), rb.begin() + static_cast<ptrdiff_t>(bytesRead)),
+                  std::string("[Boot]\r\nOS=TitanNTFS\r\n"), "GPT partition file content must match");
+    }
+
+    // 2. Optional real MicaNT NTFS 3.1 image read-only interop test (never modifies external image!)
+    const std::filesystem::path micaImg = "C:\\Users\\admin\\source\\MicaNT\\build\\micant_ntfs.img";
+    std::error_code ec;
+    if (std::filesystem::exists(micaImg, ec) && std::filesystem::is_regular_file(micaImg, ec)) {
+        std::ifstream ifs(micaImg, std::ios::binary | std::ios::ate);
+        ASSERT_TRUE(ifs.is_open(), "open micant_ntfs.img read-only");
+        const auto fileSize = static_cast<size_t>(ifs.tellg());
+        ifs.seekg(0, std::ios::beg);
+        ASSERT_TRUE(fileSize >= 512 && (fileSize % 512) == 0, "micant_ntfs.img must be sector-aligned");
+
+        auto roMem = std::make_shared<titanntfs::MemoryBlockDevice>("MicaNT_RO", fileSize / 512, 512);
+        ifs.read(reinterpret_cast<char*>(roMem->getRawStorage().data()), static_cast<std::streamsize>(fileSize));
+        ASSERT_TRUE(ifs.good(), "read micant_ntfs.img bytes");
+
+        titanntfs::NtfsFileSystem mfs;
+        ASSERT_TRUE(titanntfs::IsSuccess(mfs.mount(roMem)), "mount real MicaNT GPT+NTFS 3.1 image");
+        ASSERT_EQ(mfs.getPartitionLba(), 2048u, "MicaNT GPT partition starts at LBA 2048");
+
+        titanntfs::NtfsFileRecord readmeRec{}, iniRec{};
+        ASSERT_TRUE(mfs.getFileRecord(L"\\README.txt", readmeRec), "MicaNT \\README.txt must exist");
+        ASSERT_TRUE(readmeRec.fileSize > 0, "MicaNT \\README.txt must be non-empty");
+        ASSERT_TRUE(mfs.getFileRecord(L"\\MicaNT\\system.ini", iniRec), "MicaNT \\MicaNT\\system.ini must exist");
+        ASSERT_TRUE(iniRec.fileSize > 0, "MicaNT \\MicaNT\\system.ini must be non-empty");
+
+        std::vector<uint8_t> readmeBuf(static_cast<size_t>(readmeRec.fileSize), 0);
+        std::vector<uint8_t> iniBuf(static_cast<size_t>(iniRec.fileSize), 0);
+        size_t r1 = 0, r2 = 0;
+        ASSERT_TRUE(titanntfs::IsSuccess(mfs.readFile(L"\\README.txt", L"", 0, readmeBuf, r1)), "read MicaNT README.txt");
+        ASSERT_TRUE(titanntfs::IsSuccess(mfs.readFile(L"\\MicaNT\\system.ini", L"", 0, iniBuf, r2)), "read MicaNT system.ini");
+        ASSERT_EQ(r1, readmeRec.fileSize, "README.txt full read");
+        ASSERT_EQ(r2, iniRec.fileSize, "system.ini full read");
+
+        std::vector<titanntfs::NtfsFileRecord> sys32;
+        ASSERT_TRUE(mfs.listDirectory(L"\\Windows\\System32", sys32), "list MicaNT \\Windows\\System32");
+        ASSERT_TRUE(sys32.size() >= 10, "MicaNT \\Windows\\System32 must enumerate INDX children");
+
+        std::cout << "    [PASS] Real MicaNT NTFS 3.1 image mounted & verified ("
+                  << mfs.getRecordCount() << " records, System32 entries=" << sys32.size() << ")\n";
+    }
+
+    std::cout << "    [PASS] GPT + NTFS 3.1 partition discovery & interop verified\n";
+}
+
 int main() {
     std::cout << "========================================================\n"
               << "TitanNTFS Clean-Room Verification Suite\n"
@@ -526,6 +918,7 @@ int main() {
 
     Test_USA_Fixups();
     Test_RunList_Decoding();
+    Test_RunList_Encoding_RoundTrip();
     Test_NTFS_Format_And_Mount();
     Test_NTFS_File_And_AlternateDataStreams();
     Test_NTFS_Directory_Lifecycle();
@@ -534,6 +927,9 @@ int main() {
     Test_MFT_Scrubbing_And_Repair();
     Test_Compression_LZ4_And_RLE();
     Test_Hardening_Regressions();
+    Test_Cold_Remount_Persistence();
+    Test_OnDisk_BitRot_Scrub_And_MftMirr_Repair();
+    Test_Gpt_And_MicaNT_Interop();
 
     std::cout << "========================================================\n"
               << "[+] All TitanNTFS unit tests passed successfully (100% Green)\n"
