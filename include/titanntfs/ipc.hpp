@@ -15,6 +15,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <sddl.h>
 #else
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -27,6 +28,8 @@ namespace titanntfs {
 // ============================================================================
 // IPC Commands & Wire Protocol
 // ============================================================================
+
+inline constexpr uint32_t MAX_IPC_PAYLOAD_SIZE = 1048576u; // 1 MiB ceiling
 
 enum IpcCommand : uint32_t {
     IpcCmdPing          = 0,
@@ -84,6 +87,9 @@ public:
     }
 
     static int send(uint32_t cmd, const std::string& request, std::string& response, uint32_t timeoutMs = 5000) {
+        if (request.size() > MAX_IPC_PAYLOAD_SIZE) {
+            return -1;
+        }
 #ifdef _WIN32
         const wchar_t* pipeName = L"\\\\.\\pipe\\titanntfs_ipc";
         if (!WaitNamedPipeW(pipeName, timeoutMs)) {
@@ -113,35 +119,51 @@ public:
             .payloadLength = static_cast<uint32_t>(request.size())
         };
 
-        DWORD written = 0;
-        if (!WriteFile(hPipe, &reqHdr, sizeof(reqHdr), &written, nullptr)) {
+        auto writeExact = [](HANDLE h, const void* buf, size_t len) -> bool {
+            const uint8_t* p = static_cast<const uint8_t*>(buf);
+            size_t total = 0;
+            while (total < len) {
+                DWORD w = 0;
+                if (!WriteFile(h, p + total, static_cast<DWORD>(len - total), &w, nullptr) || w == 0) {
+                    return false;
+                }
+                total += w;
+            }
+            return true;
+        };
+
+        auto readExact = [](HANDLE h, void* buf, size_t len) -> bool {
+            uint8_t* p = static_cast<uint8_t*>(buf);
+            size_t total = 0;
+            while (total < len) {
+                DWORD r = 0;
+                if (!ReadFile(h, p + total, static_cast<DWORD>(len - total), &r, nullptr) || r == 0) {
+                    return false;
+                }
+                total += r;
+            }
+            return true;
+        };
+
+        if (!writeExact(hPipe, &reqHdr, sizeof(reqHdr)) ||
+            (!request.empty() && !writeExact(hPipe, request.data(), request.size()))) {
             CloseHandle(hPipe);
             return -1;
         }
 
-        if (!request.empty()) {
-            if (!WriteFile(hPipe, request.data(), static_cast<DWORD>(request.size()), &written, nullptr)) {
-                CloseHandle(hPipe);
-                return -1;
-            }
-        }
-
         IpcResponseHeader respHdr{};
-        DWORD bytesRead = 0;
-        if (!ReadFile(hPipe, &respHdr, sizeof(respHdr), &bytesRead, nullptr) || bytesRead != sizeof(respHdr)) {
+        if (!readExact(hPipe, &respHdr, sizeof(respHdr)) ||
+            respHdr.magic != 0x4E54465349504331ULL ||
+            respHdr.payloadLength > MAX_IPC_PAYLOAD_SIZE) {
             CloseHandle(hPipe);
             return -1;
         }
 
         if (respHdr.payloadLength > 0) {
             response.resize(respHdr.payloadLength);
-            DWORD totalRead = 0;
-            while (totalRead < respHdr.payloadLength) {
-                DWORD chunk = 0;
-                if (!ReadFile(hPipe, response.data() + totalRead, respHdr.payloadLength - totalRead, &chunk, nullptr) || chunk == 0) {
-                    break;
-                }
-                totalRead += chunk;
+            if (!readExact(hPipe, response.data(), respHdr.payloadLength)) {
+                CloseHandle(hPipe);
+                return -1;
             }
         } else {
             response.clear();
@@ -176,14 +198,16 @@ public:
         }
 
         if (!request.empty()) {
-            if (::write(s, request.data(), request.size()) < 0) {
+            if (::write(s, request.data(), request.size()) != static_cast<ssize_t>(request.size())) {
                 close(s);
                 return -1;
             }
         }
 
         IpcResponseHeader respHdr{};
-        if (::read(s, &respHdr, sizeof(respHdr)) != sizeof(respHdr)) {
+        if (::read(s, &respHdr, sizeof(respHdr)) != sizeof(respHdr) ||
+            respHdr.magic != 0x4E54465349504331ULL ||
+            respHdr.payloadLength > MAX_IPC_PAYLOAD_SIZE) {
             close(s);
             return -1;
         }
@@ -193,8 +217,11 @@ public:
             size_t total = 0;
             while (total < respHdr.payloadLength) {
                 ssize_t n = ::read(s, response.data() + total, respHdr.payloadLength - total);
-                if (n <= 0) break;
-                total += n;
+                if (n <= 0) {
+                    close(s);
+                    return -1;
+                }
+                total += static_cast<size_t>(n);
             }
         } else {
             response.clear();
@@ -218,6 +245,10 @@ public:
     bool start(IpcHandler handler) {
         if (running_) return true;
         handler_ = std::move(handler);
+#ifdef _WIN32
+        hStopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!hStopEvent_) return false;
+#endif
         running_ = true;
         serverThread_ = std::thread(&IpcServer::listenLoop, this);
         return true;
@@ -227,13 +258,21 @@ public:
         if (!running_) return;
         running_ = false;
 
-        std::string dummyResp;
-        IpcClient::send(IpcCmdPing, "", dummyResp, 100);
+#ifdef _WIN32
+        if (hStopEvent_) {
+            SetEvent(hStopEvent_);
+        }
+#endif
 
         if (serverThread_.joinable()) {
             serverThread_.join();
         }
-#ifndef _WIN32
+#ifdef _WIN32
+        if (hStopEvent_) {
+            CloseHandle(hStopEvent_);
+            hStopEvent_ = nullptr;
+        }
+#else
         unlink("/tmp/titanntfs_ipc.sock");
 #endif
     }
@@ -241,54 +280,142 @@ public:
     [[nodiscard]] bool isRunning() const noexcept { return running_; }
 
 private:
+#ifdef _WIN32
+    bool readExactOverlapped(HANDLE hPipe, void* buf, size_t len, HANDLE hIoEvent) {
+        uint8_t* p = static_cast<uint8_t*>(buf);
+        size_t total = 0;
+        while (total < len && running_) {
+            OVERLAPPED ov{};
+            ov.hEvent = hIoEvent;
+            ResetEvent(hIoEvent);
+            DWORD chunk = 0;
+            BOOL ok = ReadFile(hPipe, p + total, static_cast<DWORD>(len - total), &chunk, &ov);
+            if (!ok) {
+                DWORD err = GetLastError();
+                if (err != ERROR_IO_PENDING) return false;
+                HANDLE waits[2] = { hIoEvent, hStopEvent_ };
+                DWORD wr = WaitForMultipleObjects(2, waits, FALSE, 5000);
+                if (wr != WAIT_OBJECT_0) {
+                    CancelIo(hPipe);
+                    return false;
+                }
+                if (!GetOverlappedResult(hPipe, &ov, &chunk, FALSE)) return false;
+            }
+            if (chunk == 0) return false;
+            total += chunk;
+        }
+        return total == len;
+    }
+
+    bool writeExactOverlapped(HANDLE hPipe, const void* buf, size_t len, HANDLE hIoEvent) {
+        const uint8_t* p = static_cast<const uint8_t*>(buf);
+        size_t total = 0;
+        while (total < len && running_) {
+            OVERLAPPED ov{};
+            ov.hEvent = hIoEvent;
+            ResetEvent(hIoEvent);
+            DWORD chunk = 0;
+            BOOL ok = WriteFile(hPipe, p + total, static_cast<DWORD>(len - total), &chunk, &ov);
+            if (!ok) {
+                DWORD err = GetLastError();
+                if (err != ERROR_IO_PENDING) return false;
+                HANDLE waits[2] = { hIoEvent, hStopEvent_ };
+                DWORD wr = WaitForMultipleObjects(2, waits, FALSE, 5000);
+                if (wr != WAIT_OBJECT_0) {
+                    CancelIo(hPipe);
+                    return false;
+                }
+                if (!GetOverlappedResult(hPipe, &ov, &chunk, FALSE)) return false;
+            }
+            if (chunk == 0) return false;
+            total += chunk;
+        }
+        return total == len;
+    }
+#endif
+
     void listenLoop() {
 #ifdef _WIN32
         const wchar_t* pipeName = L"\\\\.\\pipe\\titanntfs_ipc";
 
+        // Enforce explicit Admin + LocalSystem DACL (fail-closed)
+        PSECURITY_DESCRIPTOR pSD = nullptr;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                L"D:P(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1, &pSD, nullptr)) {
+            return;
+        }
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.lpSecurityDescriptor = pSD;
+        sa.bInheritHandle = FALSE;
+
         HANDLE hPipe = CreateNamedPipeW(
             pipeName,
-            PIPE_ACCESS_DUPLEX,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
             PIPE_UNLIMITED_INSTANCES,
             65536,
             65536,
             1000,
-            nullptr
+            &sa
         );
+        LocalFree(pSD);
 
         if (hPipe == INVALID_HANDLE_VALUE) {
             return;
         }
 
+        HANDLE hIoEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!hIoEvent) {
+            CloseHandle(hPipe);
+            return;
+        }
+
         while (running_) {
-            BOOL connected = ConnectNamedPipe(hPipe, nullptr) ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
+            OVERLAPPED connOv{};
+            connOv.hEvent = hIoEvent;
+            ResetEvent(hIoEvent);
+
+            BOOL connected = ConnectNamedPipe(hPipe, &connOv);
             if (!connected) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                continue;
+                DWORD err = GetLastError();
+                if (err == ERROR_IO_PENDING) {
+                    HANDLE waits[2] = { hIoEvent, hStopEvent_ };
+                    DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                    if (wr != WAIT_OBJECT_0) {
+                        CancelIo(hPipe);
+                        break;
+                    }
+                    DWORD dummy = 0;
+                    if (!GetOverlappedResult(hPipe, &connOv, &dummy, FALSE)) {
+                        continue;
+                    }
+                } else if (err != ERROR_PIPE_CONNECTED) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    continue;
+                }
             }
             if (!running_) break;
 
             IpcHeader reqHdr{};
-            DWORD bytesRead = 0;
-            if (ReadFile(hPipe, &reqHdr, sizeof(reqHdr), &bytesRead, nullptr) && bytesRead == sizeof(reqHdr)) {
-                if (reqHdr.magic == 0x4E54465349504331ULL) {
-                    std::string requestStr;
-                    if (reqHdr.payloadLength > 0) {
-                        requestStr.resize(reqHdr.payloadLength);
-                        DWORD totalRead = 0;
-                        while (totalRead < reqHdr.payloadLength) {
-                            DWORD chunk = 0;
-                            if (!ReadFile(hPipe, requestStr.data() + totalRead, reqHdr.payloadLength - totalRead, &chunk, nullptr) || chunk == 0) {
-                                break;
-                            }
-                            totalRead += chunk;
-                        }
-                    }
+            if (readExactOverlapped(hPipe, &reqHdr, sizeof(reqHdr), hIoEvent) &&
+                reqHdr.magic == 0x4E54465349504331ULL &&
+                reqHdr.payloadLength <= MAX_IPC_PAYLOAD_SIZE) {
+                std::string requestStr;
+                bool payloadOk = true;
+                if (reqHdr.payloadLength > 0) {
+                    requestStr.resize(reqHdr.payloadLength);
+                    payloadOk = readExactOverlapped(hPipe, requestStr.data(), reqHdr.payloadLength, hIoEvent);
+                }
 
+                if (payloadOk) {
                     std::string responseStr;
                     int statusCode = 0;
                     if (handler_) {
                         statusCode = handler_(reqHdr.command, requestStr, responseStr);
+                    }
+                    if (responseStr.size() > MAX_IPC_PAYLOAD_SIZE) {
+                        responseStr.resize(MAX_IPC_PAYLOAD_SIZE);
                     }
 
                     IpcResponseHeader respHdr{
@@ -297,10 +424,9 @@ private:
                         .payloadLength = static_cast<uint32_t>(responseStr.size())
                     };
 
-                    DWORD written = 0;
-                    WriteFile(hPipe, &respHdr, sizeof(respHdr), &written, nullptr);
-                    if (!responseStr.empty()) {
-                        WriteFile(hPipe, responseStr.data(), static_cast<DWORD>(responseStr.size()), &written, nullptr);
+                    if (writeExactOverlapped(hPipe, &respHdr, sizeof(respHdr), hIoEvent) &&
+                        !responseStr.empty()) {
+                        writeExactOverlapped(hPipe, responseStr.data(), responseStr.size(), hIoEvent);
                     }
                     FlushFileBuffers(hPipe);
                 }
@@ -309,6 +435,7 @@ private:
             DisconnectNamedPipe(hPipe);
         }
 
+        CloseHandle(hIoEvent);
         CloseHandle(hPipe);
 #else
         const char* sockPath = "/tmp/titanntfs_ipc.sock";
@@ -340,23 +467,32 @@ private:
             if (clientFd < 0) continue;
 
             IpcHeader reqHdr{};
-            if (::read(clientFd, &reqHdr, sizeof(reqHdr)) == sizeof(reqHdr)) {
-                if (reqHdr.magic == 0x4E54465349504331ULL) {
-                    std::string reqStr;
-                    if (reqHdr.payloadLength > 0) {
-                        reqStr.resize(reqHdr.payloadLength);
-                        size_t total = 0;
-                        while (total < reqHdr.payloadLength) {
-                            ssize_t n = ::read(clientFd, reqStr.data() + total, reqHdr.payloadLength - total);
-                            if (n <= 0) break;
-                            total += n;
+            if (::read(clientFd, &reqHdr, sizeof(reqHdr)) == sizeof(reqHdr) &&
+                reqHdr.magic == 0x4E54465349504331ULL &&
+                reqHdr.payloadLength <= MAX_IPC_PAYLOAD_SIZE) {
+                std::string reqStr;
+                bool payloadOk = true;
+                if (reqHdr.payloadLength > 0) {
+                    reqStr.resize(reqHdr.payloadLength);
+                    size_t total = 0;
+                    while (total < reqHdr.payloadLength) {
+                        ssize_t n = ::read(clientFd, reqStr.data() + total, reqHdr.payloadLength - total);
+                        if (n <= 0) {
+                            payloadOk = false;
+                            break;
                         }
+                        total += static_cast<size_t>(n);
                     }
+                }
 
+                if (payloadOk) {
                     std::string respStr;
                     int statusCode = 0;
                     if (handler_) {
                         statusCode = handler_(reqHdr.command, reqStr, respStr);
+                    }
+                    if (respStr.size() > MAX_IPC_PAYLOAD_SIZE) {
+                        respStr.resize(MAX_IPC_PAYLOAD_SIZE);
                     }
 
                     IpcResponseHeader respHdr{
@@ -380,6 +516,9 @@ private:
     std::atomic<bool> running_{false};
     std::thread serverThread_;
     IpcHandler handler_;
+#ifdef _WIN32
+    HANDLE hStopEvent_{nullptr};
+#endif
 };
 
 } // namespace titanntfs

@@ -1,10 +1,15 @@
 #include "titanntfs/ntfs.hpp"
 #include "titanntfs/compression.hpp"
+#include "titanntfs/ipc.hpp"
+#ifdef _WIN32
+#include "titanntfs/winfsp_bridge.hpp"
+#endif
 #include <iostream>
 #include <cassert>
 #include <vector>
 #include <string>
 #include <cstring>
+#include <climits>
 
 #define ASSERT_TRUE(cond, msg) \
     do { \
@@ -263,6 +268,257 @@ void Test_Compression_LZ4_And_RLE() {
     std::cout << "    [PASS] Clean-room LZ4 and RLE compression verified\n";
 }
 
+void Test_Hardening_Regressions() {
+    std::cout << "[*] Running Test_Hardening_Regressions...\n";
+
+    // 1. LZ4 tiny inputs (< 12 bytes) & crafted invalid offsets
+    for (size_t sz = 0; sz <= 16; ++sz) {
+        std::vector<uint8_t> raw(sz);
+        for (size_t i = 0; i < sz; ++i) raw[i] = static_cast<uint8_t>('a' + i);
+        std::vector<uint8_t> comp;
+        titanntfs::CompressionEngine::CompressLZ4(raw, comp);
+        std::vector<uint8_t> decomp(sz, 0xCC);
+        ASSERT_TRUE(titanntfs::CompressionEngine::DecompressLZ4(comp, decomp), "LZ4 tiny round-trip must succeed");
+        ASSERT_TRUE(decomp == raw, "LZ4 tiny data must match");
+    }
+    {
+        std::vector<uint8_t> badZeroOff = {0x10, 'X', 0x00, 0x00};
+        std::vector<uint8_t> out(16, 0);
+        ASSERT_TRUE(!titanntfs::CompressionEngine::DecompressLZ4(badZeroOff, out), "LZ4 offset==0 must fail");
+        std::vector<uint8_t> badBigOff = {0x10, 'X', 0x32, 0x00};
+        ASSERT_TRUE(!titanntfs::CompressionEngine::DecompressLZ4(badBigOff, out), "LZ4 offset > written must fail");
+    }
+
+    // 2. IPC 1 MiB payload cap rejection
+    {
+        std::string huge(titanntfs::MAX_IPC_PAYLOAD_SIZE + 1, 'Q');
+        std::string resp;
+        int rc = titanntfs::IpcClient::send(titanntfs::IpcCmdPing, huge, resp, 10);
+        ASSERT_EQ(rc, -1, "IPC client must reject >1 MiB payload");
+    }
+
+    // 3. RunListEngine: sparse runs, nibble bounds, 8-byte signed offset, and overflow
+    {
+        // Run 1: len=4, offset=+100 (LCN 100); Run 2: SPARSE (offsetFieldSize=0) len=6 (LCN -1); Run 3: len=2, offset=+10 (LCN 110)
+        std::vector<uint8_t> sparseRuns = {
+            0x21, 0x04, 0x64, 0x00,
+            0x01, 0x06,
+            0x11, 0x02, 0x0A,
+            0x00
+        };
+        std::vector<titanntfs::DataRun> decoded;
+        ASSERT_TRUE(titanntfs::RunListEngine::parseRunList(sparseRuns.data(), sparseRuns.size(), decoded),
+                    "parseRunList with sparse run must succeed");
+        ASSERT_EQ(decoded.size(), 3u, "Must decode 3 runs");
+        ASSERT_EQ(decoded[0].lcnOffset, 100, "Run 0 LCN must be 100");
+        ASSERT_EQ(decoded[1].lcnOffset, -1, "Run 1 must be marked sparse (lcnOffset == -1)");
+        ASSERT_EQ(decoded[1].clusterCount, 6u, "Run 1 sparse length must be 6");
+        ASSERT_EQ(decoded[2].lcnOffset, 110, "Run 2 LCN must be relative to prior physical LCN (110)");
+
+        // Invalid nibble sizes: lenFieldSize == 0, lenFieldSize == 9, offsetFieldSize == 9
+        std::vector<uint8_t> badLen0 = {0x10, 0x01, 0x00};
+        ASSERT_TRUE(!titanntfs::RunListEngine::parseRunList(badLen0.data(), badLen0.size(), decoded), "lenFieldSize==0 must fail");
+        std::vector<uint8_t> badLen9(16, 0x01); badLen9[0] = 0x19;
+        ASSERT_TRUE(!titanntfs::RunListEngine::parseRunList(badLen9.data(), badLen9.size(), decoded), "lenFieldSize>8 must fail");
+        std::vector<uint8_t> badOff9(16, 0x01); badOff9[0] = 0x91;
+        ASSERT_TRUE(!titanntfs::RunListEngine::parseRunList(badOff9.data(), badOff9.size(), decoded), "offsetFieldSize>8 must fail");
+
+        // 8-byte negative offset (-100) from LCN 500 -> LCN 400 (no << 64 UB!)
+        std::vector<uint8_t> neg8 = {
+            0x21, 0x01, 0xF4, 0x01, // LCN = 500
+            0x81, 0x03,             // len = 3, 8-byte offset = -100 (0xFFFFFFFFFFFFFF9C)
+            0x9C, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0x00
+        };
+        ASSERT_TRUE(titanntfs::RunListEngine::parseRunList(neg8.data(), neg8.size(), decoded), "8-byte negative offset must succeed");
+        ASSERT_EQ(decoded.size(), 2u, "Must decode 2 runs");
+        ASSERT_EQ(decoded[1].lcnOffset, 400, "500 + (-100) must equal 400");
+
+        // Signed int64 overflow in currentLcn + offset must fail
+        std::vector<uint8_t> ovfRun = {
+            0x81, 0x01, 0xF0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, // INT64_MAX - 15
+            0x11, 0x01, 0x20,                                           // +32 -> overflows INT64_MAX
+            0x00
+        };
+        ASSERT_TRUE(!titanntfs::RunListEngine::parseRunList(ovfRun.data(), ovfRun.size(), decoded), "Signed LCN overflow must fail");
+    }
+
+    // 4. UsaEngine: sectorSize==0, BAAD rejection, two-pass non-mutation, firstAttributeOffset bounds
+    {
+        std::vector<uint8_t> rec(1024, 0);
+        auto* hdr = reinterpret_cast<titanntfs::MftRecordHeader*>(rec.data());
+        hdr->magic = titanntfs::NTFS_FILE_SIGNATURE;
+
+        ASSERT_TRUE(!titanntfs::UsaEngine::generateFixups(rec.data(), rec.size(), 0x1234, 0), "generateFixups must reject sectorSize==0");
+        ASSERT_TRUE(!titanntfs::UsaEngine::verifyFixups(rec.data(), rec.size(), 0), "verifyFixups must reject sectorSize==0");
+
+        // firstAttributeOffset colliding with USA [48..54) must fail generateFixups
+        hdr->firstAttributeOffset = 50;
+        ASSERT_TRUE(!titanntfs::UsaEngine::generateFixups(rec.data(), rec.size(), 0x1234, 512),
+                    "generateFixups must reject firstAttributeOffset colliding with USA");
+        hdr->firstAttributeOffset = 56;
+
+        // Place distinct original end words, generate fixups, then corrupt sector 2 end word
+        uint16_t orig1 = 0x1122, orig2 = 0x3344;
+        std::memcpy(rec.data() + 510, &orig1, sizeof(orig1));
+        std::memcpy(rec.data() + 1022, &orig2, sizeof(orig2));
+        ASSERT_TRUE(titanntfs::UsaEngine::generateFixups(rec.data(), rec.size(), 0x5A5A, 512), "valid generateFixups must succeed");
+
+        uint16_t badWord = 0xDEAD;
+        std::memcpy(rec.data() + 1022, &badWord, sizeof(badWord));
+        ASSERT_TRUE(!titanntfs::UsaEngine::verifyFixups(rec.data(), rec.size(), 512), "verifyFixups must reject torn sector 2");
+        uint16_t end1After = 0;
+        std::memcpy(&end1After, rec.data() + 510, sizeof(end1After));
+        ASSERT_EQ(end1After, static_cast<uint16_t>(0x5A5A), "Two-pass verifyFixups must NOT mutate sector 1 when sector 2 fails");
+
+        // Restore sector 2 USN, change magic to "BAAD" -> MUST be rejected!
+        uint16_t goodUsn = 0x5A5A;
+        std::memcpy(rec.data() + 1022, &goodUsn, sizeof(goodUsn));
+        hdr->magic = titanntfs::NTFS_BAAD_SIGNATURE;
+        ASSERT_TRUE(!titanntfs::UsaEngine::verifyFixups(rec.data(), rec.size(), 512), "verifyFixups must reject BAAD signature");
+    }
+
+    // 5. format() sectorsPerCluster overflow, mount() zero geometry, writeFile() overflow, dir rename childNames
+    {
+        auto dev = std::make_shared<titanntfs::MemoryBlockDevice>("HardDisk", 32768, 512);
+        titanntfs::NtfsFileSystem fs;
+
+        // 131072 / 512 = 256 -> would truncate uint8_t to 0! Must fail.
+        ASSERT_EQ(fs.format(*dev, 131072, L"OVF_CLUS"), titanntfs::Status::InvalidParameter,
+                  "format must reject clusterSize causing uint8_t sectorsPerCluster overflow");
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.format(*dev, 4096, L"GOOD_NTFS")), "valid 4096B cluster format must succeed");
+        fs.unmount();
+
+        // Corrupt sectorsPerCluster to 0 on disk -> mount must fail
+        auto& raw = dev->getRawStorage();
+        titanntfs::NtfsBootRecord boot{};
+        std::memcpy(&boot, raw.data(), sizeof(boot));
+        boot.sectorsPerCluster = 0;
+        std::memcpy(raw.data(), &boot, sizeof(boot));
+        ASSERT_EQ(fs.mount(dev), titanntfs::Status::CorruptVolume, "mount must reject sectorsPerCluster == 0");
+
+        // Restore and remount
+        boot.sectorsPerCluster = 8;
+        std::memcpy(raw.data(), &boot, sizeof(boot));
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.mount(dev)), "restored NTFS must mount");
+
+        // writeFile overflow
+        std::vector<uint8_t> d = {'A', 'B', 'C', 'D'};
+        size_t written = 0;
+        ASSERT_EQ(fs.writeFile(L"\\ovf.bin", L"", UINT64_MAX - 1, d, written), titanntfs::Status::InvalidParameter,
+                  "writeFile must reject 64-bit offset+size overflow");
+
+        // Directory rename updates childNames at all levels + prevents subtree cycle
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.createDirectory(L"\\DirA")), "create DirA");
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.createDirectory(L"\\DirA\\Nested")), "create DirA\\Nested");
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.createFile(L"\\DirA\\Nested\\file.txt", 0x20, 8)), "create file.txt");
+
+        ASSERT_EQ(fs.renameFile(L"\\DirA", L"\\DirA\\Nested\\Loop", false), titanntfs::Status::InvalidParameter,
+                  "subtree cycle rename must fail");
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.renameFile(L"\\DirA", L"\\DirA", false)), "self-rename must be a no-op");
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.renameFile(L"\\DirA", L"\\DirB", false)), "directory rename must succeed");
+
+        std::vector<titanntfs::NtfsFileRecord> l1, l2;
+        ASSERT_TRUE(fs.listDirectory(L"\\DirB", l1), "listDirectory on renamed dir must succeed");
+        ASSERT_EQ(l1.size(), 1u, "renamed dir must list Nested");
+        ASSERT_TRUE(l1[0].fileName == L"\\DirB\\Nested", "child path must be updated to \\DirB\\Nested");
+
+        ASSERT_TRUE(fs.listDirectory(L"\\DirB\\Nested", l2), "listDirectory on nested renamed dir must succeed");
+        ASSERT_EQ(l2.size(), 1u, "nested renamed dir must list file.txt");
+        ASSERT_TRUE(l2[0].fileName == L"\\DirB\\Nested\\file.txt", "nested child path must be updated");
+    }
+
+#ifdef _WIN32
+    // 6. WinFsp 2.1 callbacks: missing ADS in CbOpen, ADS CbSetFileSize, real FreeSize, EOF/Write flags, >260 WCHAR ReadDirectory
+    {
+        auto dev = std::make_shared<titanntfs::MemoryBlockDevice>("FspNtfs", 32768, 512); // 16 MiB
+        auto fs = std::make_shared<titanntfs::NtfsFileSystem>();
+        ASSERT_TRUE(titanntfs::IsSuccess(fs->format(*dev, 4096, L"NTFS_VOL")), "format must succeed");
+
+        titanntfs::WinFspMountSession session;
+        auto testAddDirInfo = [](titanntfs::FSP_FSCTL_DIR_INFO* dirInfo, PVOID buffer, ULONG length, PULONG pTransferred) -> BOOLEAN {
+            if (!pTransferred) return FALSE;
+            if (!dirInfo) return TRUE;
+            ULONG aligned = (*pTransferred + 7u) & ~7u;
+            if (aligned + dirInfo->Size > length) return FALSE;
+            std::memcpy(static_cast<uint8_t*>(buffer) + aligned, dirInfo, dirInfo->Size);
+            *pTransferred = aligned + dirInfo->Size;
+            return TRUE;
+        };
+        session.attachForTesting(fs, testAddDirInfo);
+
+        titanntfs::FSP_FILE_SYSTEM fakeFs{};
+        fakeFs.UserContext = &session;
+
+        // Create base file + write 100 bytes
+        ASSERT_TRUE(titanntfs::IsSuccess(fs->createFile(L"\\ads.txt", 0x20, 100)), "create ads.txt");
+
+        // Real FreeSize calculation on 16 MiB volume: TotalSize = 16 MiB, used = 4 KiB -> FreeSize = 16 MiB - 4 KiB
+        titanntfs::FSP_FSCTL_VOLUME_INFO volInfo{};
+        ASSERT_EQ(titanntfs::WinFspMountSession::CbGetVolumeInfo(&fakeFs, &volInfo), STATUS_SUCCESS, "CbGetVolumeInfo must succeed");
+        ASSERT_EQ(volInfo.TotalSize, 32768ULL * 512ULL, "TotalSize must be 16 MiB");
+        ASSERT_EQ(volInfo.FreeSize, (32768ULL * 512ULL) - 4096ULL, "FreeSize must reflect real used bytes (not hardcoded 64 MiB)");
+
+        // CbOpen & CbGetSecurityByName on NON-EXISTENT ADS must return STATUS_OBJECT_NAME_NOT_FOUND
+        PVOID missingCtx = nullptr;
+        titanntfs::FSP_FSCTL_FILE_INFO fi{};
+        std::wstring missingAds = L"\\ads.txt:DoesNotExist";
+        ASSERT_EQ(titanntfs::WinFspMountSession::CbOpen(&fakeFs, missingAds.data(), 0, 0, &missingCtx, &fi),
+                  STATUS_OBJECT_NAME_NOT_FOUND, "CbOpen on missing ADS must return STATUS_OBJECT_NAME_NOT_FOUND");
+        ASSERT_EQ(titanntfs::WinFspMountSession::CbGetSecurityByName(&fakeFs, missingAds.data(), nullptr, nullptr, nullptr),
+                  STATUS_OBJECT_NAME_NOT_FOUND, "CbGetSecurityByName on missing ADS must return STATUS_OBJECT_NAME_NOT_FOUND");
+
+        // Create ADS via CbCreate, write/append/constrained write, resize via CbSetFileSize, read EOF
+        PVOID adsCtx = nullptr;
+        std::wstring realAds = L"\\ads.txt:MyStream";
+        ASSERT_EQ(titanntfs::WinFspMountSession::CbCreate(&fakeFs, realAds.data(), 0, 0, FILE_ATTRIBUTE_ARCHIVE, nullptr, 0, &adsCtx, &fi),
+                  STATUS_SUCCESS, "CbCreate on ADS must succeed");
+
+        const char p1[] = "Hello";
+        const char p2[] = "World";
+        ULONG xfer = 0;
+        ASSERT_EQ(titanntfs::WinFspMountSession::CbWrite(&fakeFs, adsCtx, const_cast<char*>(p1), 0, 5, FALSE, FALSE, &xfer, &fi),
+                  STATUS_SUCCESS, "Initial ADS CbWrite must succeed");
+        ASSERT_EQ(titanntfs::WinFspMountSession::CbWrite(&fakeFs, adsCtx, const_cast<char*>(p2), UINT64_MAX, 5, TRUE, FALSE, &xfer, &fi),
+                  STATUS_SUCCESS, "WriteToEndOfFile ADS CbWrite must append cleanly");
+        ASSERT_EQ(fi.FileSize, 10u, "ADS size must be 10 after append");
+
+        const char p3[] = "1234567890";
+        ASSERT_EQ(titanntfs::WinFspMountSession::CbWrite(&fakeFs, adsCtx, const_cast<char*>(p3), 8, 10, FALSE, TRUE, &xfer, &fi),
+                  STATUS_SUCCESS, "ConstrainedIo ADS CbWrite must succeed");
+        ASSERT_EQ(xfer, 2u, "ConstrainedIo must clamp to 2 remaining bytes");
+        ASSERT_EQ(fi.FileSize, 10u, "ConstrainedIo must not grow ADS");
+
+        // CbSetFileSize on ADS must truncate ADS to 4 bytes!
+        ASSERT_EQ(titanntfs::WinFspMountSession::CbSetFileSize(&fakeFs, adsCtx, 4, FALSE, &fi),
+                  STATUS_SUCCESS, "CbSetFileSize on ADS must succeed");
+        ASSERT_EQ(fi.FileSize, 4u, "ADS size must be truncated to 4");
+
+        // CbRead at EOF must return STATUS_END_OF_FILE
+        char rbuf[16] = {};
+        ASSERT_EQ(titanntfs::WinFspMountSession::CbRead(&fakeFs, adsCtx, rbuf, 4, 16, &xfer),
+                  STATUS_END_OF_FILE, "CbRead at EOF must return STATUS_END_OF_FILE");
+        titanntfs::WinFspMountSession::CbClose(&fakeFs, adsCtx);
+
+        // CbReadDirectory with > 260 WCHAR filename must NOT overflow heap buffer
+        std::wstring longName = L"\\" + std::wstring(300, L'N') + L".txt";
+        ASSERT_TRUE(titanntfs::IsSuccess(fs->createFile(longName, 0x20, 0)), "create long filename must succeed");
+        PVOID dirCtx = nullptr;
+        std::wstring rootName = L"\\";
+        ASSERT_EQ(titanntfs::WinFspMountSession::CbOpen(&fakeFs, rootName.data(), FILE_DIRECTORY_FILE, 0, &dirCtx, &fi),
+                  STATUS_SUCCESS, "CbOpen root must succeed");
+        std::vector<uint8_t> enumBuf(4096, 0);
+        ULONG enumBytes = 0;
+        ASSERT_EQ(titanntfs::WinFspMountSession::CbReadDirectory(&fakeFs, dirCtx, nullptr, nullptr, enumBuf.data(), static_cast<ULONG>(enumBuf.size()), &enumBytes),
+                  STATUS_SUCCESS, "CbReadDirectory with 304-char name must succeed without overflow");
+        ASSERT_TRUE(enumBytes > 600u, "CbReadDirectory must enumerate the 304-char filename");
+        titanntfs::WinFspMountSession::CbClose(&fakeFs, dirCtx);
+    }
+#endif
+
+    std::cout << "    [PASS] All TitanNTFS P0/P1 hardening regressions verified\n";
+}
+
 int main() {
     std::cout << "========================================================\n"
               << "TitanNTFS Clean-Room Verification Suite\n"
@@ -277,6 +533,7 @@ int main() {
     Test_Alternate_Data_Streams_Enumeration_And_Deletion();
     Test_MFT_Scrubbing_And_Repair();
     Test_Compression_LZ4_And_RLE();
+    Test_Hardening_Regressions();
 
     std::cout << "========================================================\n"
               << "[+] All TitanNTFS unit tests passed successfully (100% Green)\n"

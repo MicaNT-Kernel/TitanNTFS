@@ -22,57 +22,89 @@ namespace titanntfs {
 class UsaEngine {
 public:
     static bool verifyFixups(uint8_t* recordData, size_t recordSize, uint32_t sectorSize = 512) {
-        if (!recordData || recordSize < sizeof(MftRecordHeader)) return false;
-        const auto* hdr = reinterpret_cast<const MftRecordHeader*>(recordData);
+        if (!recordData || sectorSize < sizeof(uint16_t)) return false;
+        if (recordSize < sizeof(MftRecordHeader) || recordSize < sectorSize || (recordSize % sectorSize) != 0) {
+            return false;
+        }
+        MftRecordHeader hdr{};
+        std::memcpy(&hdr, recordData, sizeof(hdr));
 
-        if (hdr->magic != NTFS_FILE_SIGNATURE && hdr->magic != NTFS_BAAD_SIGNATURE) {
+        // Reject corrupt "BAAD" records and any unknown signature (only valid "FILE" records pass)
+        if (hdr.magic != NTFS_FILE_SIGNATURE) {
             return false;
         }
 
         const size_t numSectors = recordSize / sectorSize;
-        if (hdr->usaCount < numSectors + 1) return false;
+        if (numSectors == 0 || numSectors >= UINT16_MAX) return false;
+        if (hdr.usaCount < numSectors + 1) return false;
 
-        const size_t usaByteOffset = hdr->usaOffset;
-        if (usaByteOffset + (hdr->usaCount * sizeof(uint16_t)) > recordSize) {
+        const size_t usaByteOffset = hdr.usaOffset;
+        const size_t usaBytes = static_cast<size_t>(hdr.usaCount) * sizeof(uint16_t);
+        if (usaByteOffset < sizeof(MftRecordHeader) ||
+            usaByteOffset > recordSize ||
+            usaBytes > recordSize - usaByteOffset ||
+            usaByteOffset + usaBytes > sectorSize - sizeof(uint16_t)) {
             return false;
         }
 
-        const auto* usa = reinterpret_cast<const uint16_t*>(recordData + usaByteOffset);
-        const uint16_t usn = usa[0]; // Update Sequence Number
+        uint16_t usn = 0;
+        std::memcpy(&usn, recordData + usaByteOffset, sizeof(uint16_t));
 
+        // Pass 1: Verify ALL sector end words before mutating ANY byte in recordData
         for (size_t i = 0; i < numSectors; ++i) {
             const size_t sectorEndOffset = ((i + 1) * sectorSize) - sizeof(uint16_t);
-            auto* sectorEndWord = reinterpret_cast<uint16_t*>(recordData + sectorEndOffset);
-
-            if (*sectorEndWord != usn) {
+            uint16_t sectorEndWord = 0;
+            std::memcpy(&sectorEndWord, recordData + sectorEndOffset, sizeof(uint16_t));
+            if (sectorEndWord != usn) {
                 return false; // Fixup validation failed: disk sector torn or corrupt
             }
+        }
 
-            // Restore original word from fixup array
-            *sectorEndWord = usa[i + 1];
+        // Pass 2: Restore all original words now that every sector passed verification
+        for (size_t i = 0; i < numSectors; ++i) {
+            const size_t sectorEndOffset = ((i + 1) * sectorSize) - sizeof(uint16_t);
+            uint16_t origWord = 0;
+            std::memcpy(&origWord, recordData + usaByteOffset + ((i + 1) * sizeof(uint16_t)), sizeof(uint16_t));
+            std::memcpy(recordData + sectorEndOffset, &origWord, sizeof(uint16_t));
         }
 
         return true;
     }
 
     static bool generateFixups(uint8_t* recordData, size_t recordSize, uint16_t newUsn, uint32_t sectorSize = 512) {
-        if (!recordData || recordSize < sizeof(MftRecordHeader)) return false;
-        auto* hdr = reinterpret_cast<MftRecordHeader*>(recordData);
+        if (!recordData || sectorSize < sizeof(uint16_t)) return false;
+        if (recordSize < sizeof(MftRecordHeader) || recordSize < sectorSize || (recordSize % sectorSize) != 0) {
+            return false;
+        }
 
         const size_t numSectors = recordSize / sectorSize;
-        hdr->usaOffset = static_cast<uint16_t>(sizeof(MftRecordHeader));
-        hdr->usaCount = static_cast<uint16_t>(numSectors + 1);
+        if (numSectors == 0 || numSectors >= UINT16_MAX) return false;
 
-        auto* usa = reinterpret_cast<uint16_t*>(recordData + hdr->usaOffset);
-        usa[0] = newUsn;
+        MftRecordHeader hdr{};
+        std::memcpy(&hdr, recordData, sizeof(hdr));
+
+        const size_t usaOffset = sizeof(MftRecordHeader);
+        const size_t usaBytes = (numSectors + 1) * sizeof(uint16_t);
+        if (usaOffset + usaBytes > recordSize ||
+            usaOffset + usaBytes > sectorSize - sizeof(uint16_t)) {
+            return false;
+        }
+        if (hdr.firstAttributeOffset != 0 && usaOffset + usaBytes > hdr.firstAttributeOffset) {
+            return false;
+        }
+
+        hdr.usaOffset = static_cast<uint16_t>(usaOffset);
+        hdr.usaCount = static_cast<uint16_t>(numSectors + 1);
+        std::memcpy(recordData, &hdr, sizeof(hdr));
+
+        std::memcpy(recordData + usaOffset, &newUsn, sizeof(uint16_t));
 
         for (size_t i = 0; i < numSectors; ++i) {
             const size_t sectorEndOffset = ((i + 1) * sectorSize) - sizeof(uint16_t);
-            auto* sectorEndWord = reinterpret_cast<uint16_t*>(recordData + sectorEndOffset);
-
-            // Save original word into array and overwrite with USN
-            usa[i + 1] = *sectorEndWord;
-            *sectorEndWord = newUsn;
+            uint16_t origWord = 0;
+            std::memcpy(&origWord, recordData + sectorEndOffset, sizeof(uint16_t));
+            std::memcpy(recordData + usaOffset + ((i + 1) * sizeof(uint16_t)), &origWord, sizeof(uint16_t));
+            std::memcpy(recordData + sectorEndOffset, &newUsn, sizeof(uint16_t));
         }
 
         return true;
@@ -84,7 +116,7 @@ public:
 // ============================================================================
 
 struct DataRun {
-    int64_t lcnOffset{0};
+    int64_t lcnOffset{0}; // -1 denotes a sparse run (no physical cluster allocation)
     uint64_t clusterCount{0};
 };
 
@@ -92,7 +124,7 @@ class RunListEngine {
 public:
     static bool parseRunList(const uint8_t* runList, size_t maxLen, std::vector<DataRun>& outRuns) {
         outRuns.clear();
-        if (!runList) return false;
+        if (!runList || maxLen == 0) return false;
 
         size_t pos = 0;
         int64_t currentLcn = 0;
@@ -101,28 +133,62 @@ public:
             uint8_t header = runList[pos++];
             if (header == 0) break; // Terminating byte
 
-            uint8_t lenFieldSize = header & 0x0F;
-            uint8_t offsetFieldSize = (header >> 4) & 0x0F;
+            const uint8_t lenFieldSize = header & 0x0F;
+            const uint8_t offsetFieldSize = (header >> 4) & 0x0F;
 
-            if (pos + lenFieldSize + offsetFieldSize > maxLen) return false;
+            // Validate nibble bounds: length is 1..8 bytes, offset is 0..8 bytes (0 = sparse)
+            if (lenFieldSize == 0 || lenFieldSize > 8 || offsetFieldSize > 8) {
+                outRuns.clear();
+                return false;
+            }
+            const size_t needed = static_cast<size_t>(lenFieldSize) + static_cast<size_t>(offsetFieldSize);
+            if (needed > maxLen - pos) {
+                outRuns.clear();
+                return false;
+            }
 
-            // Decode length
+            // Decode unsigned length safely
             uint64_t length = 0;
             for (uint8_t i = 0; i < lenFieldSize; ++i) {
-                length |= (static_cast<uint64_t>(runList[pos++]) << (i * 8));
+                length |= (static_cast<uint64_t>(runList[pos++]) << (static_cast<unsigned>(i) * 8u));
+            }
+            if (length == 0) {
+                outRuns.clear();
+                return false;
             }
 
-            // Decode signed offset
-            int64_t offset = 0;
+            // Sparse run: offsetFieldSize == 0 -> lcnOffset = -1 without modifying currentLcn
+            if (offsetFieldSize == 0) {
+                outRuns.push_back({-1, length});
+                continue;
+            }
+
+            // Decode unsigned offset and sign-extend without signed-shift UB
+            uint64_t rawOffset = 0;
             for (uint8_t i = 0; i < offsetFieldSize; ++i) {
-                offset |= (static_cast<int64_t>(runList[pos++]) << (i * 8));
+                rawOffset |= (static_cast<uint64_t>(runList[pos++]) << (static_cast<unsigned>(i) * 8u));
             }
-            // Sign extend
-            if (offsetFieldSize > 0 && (offset & (static_cast<int64_t>(1) << (offsetFieldSize * 8 - 1)))) {
-                offset |= ~((static_cast<int64_t>(1) << (offsetFieldSize * 8)) - 1);
+            if (offsetFieldSize < 8) {
+                const unsigned bits = static_cast<unsigned>(offsetFieldSize) * 8u;
+                const uint64_t signBit = 1ULL << (bits - 1u);
+                if ((rawOffset & signBit) != 0) {
+                    rawOffset |= (~0ULL << bits);
+                }
             }
+            const int64_t offset = static_cast<int64_t>(rawOffset);
 
-            currentLcn += offset;
+            // Checked signed addition for currentLcn + offset
+            if ((offset > 0 && currentLcn > INT64_MAX - offset) ||
+                (offset < 0 && currentLcn < INT64_MIN - offset)) {
+                outRuns.clear();
+                return false;
+            }
+            const int64_t nextLcn = currentLcn + offset;
+            if (nextLcn < 0) {
+                outRuns.clear();
+                return false;
+            }
+            currentLcn = nextLcn;
             outRuns.push_back({currentLcn, length});
         }
 
@@ -166,13 +232,20 @@ public:
         if (secSize != 512) {
             return Status::InvalidParameter;
         }
+        if (clusterSize < secSize || (clusterSize % secSize) != 0) {
+            return Status::InvalidParameter;
+        }
+        const uint64_t secPerClus64 = clusterSize / secSize;
+        if (secPerClus64 == 0 || secPerClus64 > 128 || (secPerClus64 & (secPerClus64 - 1)) != 0) {
+            return Status::InvalidParameter;
+        }
 
         const uint64_t totalSectors = dev.getTotalBlocks();
         if (totalSectors < 2048) { // Minimum volume size
             return Status::DiskFull;
         }
 
-        const uint8_t secPerClus = static_cast<uint8_t>(clusterSize / secSize);
+        const uint8_t secPerClus = static_cast<uint8_t>(secPerClus64);
 
         // 1. Synthesize NTFS Boot Record (LBA 0)
         NtfsBootRecord boot{};
@@ -220,19 +293,34 @@ public:
         if (!dev) return Status::InvalidParameter;
 
         const uint64_t secSize = dev->getBlockSize();
+        if (secSize < sizeof(NtfsBootRecord)) return Status::InvalidParameter;
+
         std::vector<uint8_t> sec0(secSize);
         Status st = dev->readBlock(0, sec0);
         if (!IsSuccess(st)) return st;
 
-        const auto* boot = reinterpret_cast<const NtfsBootRecord*>(sec0.data());
-        if (std::memcmp(boot->oemId, "NTFS    ", 8) != 0 || boot->signature != 0xAA55) {
+        NtfsBootRecord boot{};
+        std::memcpy(&boot, sec0.data(), sizeof(boot));
+        if (std::memcmp(boot.oemId, "NTFS    ", 8) != 0 || boot.signature != 0xAA55) {
             return Status::VolumeNotMounted;
         }
 
+        if ((boot.bytesPerSector != 512 && boot.bytesPerSector != 4096) ||
+            boot.sectorsPerCluster == 0 ||
+            boot.sectorsPerCluster > 128 ||
+            (boot.sectorsPerCluster & (boot.sectorsPerCluster - 1)) != 0 ||
+            boot.totalSectors64 == 0) {
+            return Status::CorruptVolume;
+        }
+        const uint64_t clusBytes = static_cast<uint64_t>(boot.bytesPerSector) * boot.sectorsPerCluster;
+        if (clusBytes == 0 || clusBytes > (64ULL * 1024 * 1024)) {
+            return Status::CorruptVolume;
+        }
+
         device_ = dev;
-        totalSectors_ = boot->totalSectors64;
-        clusterSize_ = boot->bytesPerSector * boot->sectorsPerCluster;
-        volumeSerialNumber_ = boot->volumeSerialNumber;
+        totalSectors_ = boot.totalSectors64;
+        clusterSize_ = static_cast<uint32_t>(clusBytes);
+        volumeSerialNumber_ = boot.volumeSerialNumber;
 
         if (records_.empty()) {
             NtfsFileRecord root;
@@ -266,6 +354,7 @@ public:
     Status createFile(std::wstring_view path, uint32_t attributes = 0x20, uint64_t initialSize = 0) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!mounted_) return Status::VolumeNotMounted;
+        if (initialSize > (256ULL * 1024 * 1024)) return Status::InvalidParameter;
 
         std::wstring canon = canonicalizePath(path);
         for (const auto& [num, rec] : records_) {
@@ -278,7 +367,7 @@ public:
         rec.flags = MFT_RECORD_IN_USE;
         rec.attributes = attributes;
         rec.fileSize = initialSize;
-        rec.primaryData.resize(initialSize, 0);
+        rec.primaryData.resize(static_cast<size_t>(initialSize), 0);
 
         std::wstring parent = getParentPath(canon);
         for (auto& [num, r] : records_) {
@@ -339,7 +428,16 @@ public:
     Status writeFile(std::wstring_view path, std::wstring_view streamName,
                       uint64_t offset, std::span<const uint8_t> buffer, size_t& bytesWritten) {
         std::lock_guard<std::mutex> lock(mutex_);
+        bytesWritten = 0;
         if (!mounted_) return Status::VolumeNotMounted;
+
+        if (offset > UINT64_MAX - buffer.size()) {
+            return Status::InvalidParameter;
+        }
+        const uint64_t endPos = offset + buffer.size();
+        if (endPos > (256ULL * 1024 * 1024)) {
+            return Status::InvalidParameter;
+        }
 
         std::wstring canon = canonicalizePath(path);
         NtfsFileRecord* target = nullptr;
@@ -378,15 +476,16 @@ public:
             stream = &target->alternateStreams[std::wstring(streamName)];
         }
 
-        uint64_t endPos = offset + buffer.size();
         if (endPos > stream->size()) {
-            stream->resize(endPos, 0);
+            stream->resize(static_cast<size_t>(endPos), 0);
             if (streamName.empty()) {
                 target->fileSize = endPos;
             }
         }
 
-        std::memcpy(stream->data() + offset, buffer.data(), buffer.size());
+        if (!buffer.empty()) {
+            std::memcpy(stream->data() + offset, buffer.data(), buffer.size());
+        }
         bytesWritten = buffer.size();
         return Status::Success;
     }
@@ -584,6 +683,10 @@ public:
         std::wstring oldCanon = canonicalizePath(oldPath);
         std::wstring newCanon = canonicalizePath(newPath);
 
+        if (oldCanon == L"\\" || newCanon == L"\\") {
+            return Status::InvalidParameter;
+        }
+
         NtfsFileRecord* target = nullptr;
         for (auto& [num, rec] : records_) {
             if (rec.fileName == oldCanon) {
@@ -592,6 +695,18 @@ public:
             }
         }
         if (!target) return Status::NoSuchFile;
+
+        if (oldCanon == newCanon) {
+            return Status::Success;
+        }
+
+        // Prevent moving a directory into its own subtree
+        if (target->flags & MFT_RECORD_DIRECTORY) {
+            std::wstring oldPrefix = oldCanon + L"\\";
+            if (newCanon.starts_with(oldPrefix)) {
+                return Status::InvalidParameter;
+            }
+        }
 
         // Check if destination exists
         auto destIt = std::find_if(records_.begin(), records_.end(), [&](const auto& pair) {
@@ -624,13 +739,27 @@ public:
 
         target->fileName = newCanon;
 
-        // If directory, update all recursive child prefixes
+        // If directory, update all recursive child prefixes AND childNames vectors
         if (target->flags & MFT_RECORD_DIRECTORY) {
             std::wstring oldPrefix = oldCanon + L"\\";
             std::wstring newPrefix = newCanon + L"\\";
+
+            auto rewriteChildNames = [&](std::vector<std::wstring>& children) {
+                for (auto& cn : children) {
+                    if (cn.starts_with(oldPrefix)) {
+                        cn = newPrefix + cn.substr(oldPrefix.size());
+                    }
+                }
+            };
+
+            rewriteChildNames(target->childNames);
+
             for (auto& [num, rec] : records_) {
                 if (rec.fileName.starts_with(oldPrefix)) {
                     rec.fileName = newPrefix + rec.fileName.substr(oldPrefix.size());
+                    if (rec.flags & MFT_RECORD_DIRECTORY) {
+                        rewriteChildNames(rec.childNames);
+                    }
                 }
             }
         }
@@ -651,15 +780,31 @@ public:
      * @brief Truncate or extend primary file size.
      */
     Status setFileSize(std::wstring_view path, uint64_t newSize) {
+        return setStreamSize(path, L"", newSize);
+    }
+
+    /**
+     * @brief Truncate or extend primary stream or Alternate Data Stream (ADS) size.
+     */
+    Status setStreamSize(std::wstring_view path, std::wstring_view streamName, uint64_t newSize) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!mounted_) return Status::VolumeNotMounted;
+        if (newSize > (256ULL * 1024 * 1024)) return Status::InvalidParameter;
 
         std::wstring canon = canonicalizePath(path);
         for (auto& [num, rec] : records_) {
             if (rec.fileName == canon) {
                 if (rec.flags & MFT_RECORD_DIRECTORY) return Status::FileIsADirectory;
-                rec.primaryData.resize(newSize, 0);
-                rec.fileSize = newSize;
+                if (streamName.empty()) {
+                    rec.primaryData.resize(static_cast<size_t>(newSize), 0);
+                    rec.fileSize = newSize;
+                    return Status::Success;
+                }
+                auto sIt = rec.alternateStreams.find(std::wstring(streamName));
+                if (sIt == rec.alternateStreams.end()) {
+                    return Status::NoSuchFile;
+                }
+                sIt->second.resize(static_cast<size_t>(newSize), 0);
                 return Status::Success;
             }
         }
@@ -765,7 +910,25 @@ public:
         corruptedRecordSet_.insert(recordNumber);
     }
 
-    [[nodiscard]] const std::wstring& getVolumeLabel() const noexcept {
+    [[nodiscard]] uint64_t getUsedBytes() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        uint64_t used = 0;
+        const uint64_t cs = clusterSize_ ? static_cast<uint64_t>(clusterSize_) : 4096ULL;
+        auto alignCluster = [cs](uint64_t sz) -> uint64_t {
+            if (sz == 0) return 0;
+            return (((sz - 1) / cs) + 1) * cs;
+        };
+        for (const auto& [num, rec] : records_) {
+            used += alignCluster(rec.primaryData.size());
+            for (const auto& [sName, sData] : rec.alternateStreams) {
+                used += alignCluster(sData.size());
+            }
+        }
+        return used;
+    }
+
+    [[nodiscard]] std::wstring getVolumeLabel() const {
+        std::lock_guard<std::mutex> lock(mutex_);
         return volumeLabel_;
     }
 

@@ -28,6 +28,9 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 # Standalone TitanNTFS Core Library
 add_library(titanntfs_core INTERFACE)
 target_include_directories(titanntfs_core INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+if (WIN32)
+    target_link_libraries(titanntfs_core INTERFACE advapi32)
+endif()
 
 # Test Suite Executable
 add_executable(titanntfs_tests tests/test_ntfs.cpp)
