@@ -123,8 +123,9 @@ public:
     }
 
     static bool verifyFixups(uint8_t* recordData, size_t recordSize, uint32_t sectorSize = 512) {
-        // Reject corrupt "BAAD" records and any unknown signature (only valid "FILE" records pass)
-        return verifyBlockFixups(recordData, recordSize, NTFS_FILE_SIGNATURE, sizeof(MftRecordHeader), sectorSize);
+        // Reject corrupt "BAAD" records and any unknown signature (support both NTFS 1.2 42B and NTFS 3.1 48B headers)
+        if (recordSize < sizeof(MftRecordHeader)) return false;
+        return verifyBlockFixups(recordData, recordSize, NTFS_FILE_SIGNATURE, 42, sectorSize);
     }
 
     static bool generateFixups(uint8_t* recordData, size_t recordSize, uint16_t newUsn, uint32_t sectorSize = 512) {
@@ -390,7 +391,8 @@ public:
                     gpt.sizeOfPartitionEntry <= 512 &&
                     gpt.numPartitionEntries > 0 &&
                     gpt.partitionEntryLba < devBlocks) {
-                    const uint32_t maxEntries = (std::min)(gpt.numPartitionEntries, 128u);
+                    const uint32_t gptNumEntries = gpt.numPartitionEntries;
+                    const uint32_t maxEntries = (std::min)(gptNumEntries, 128u);
                     const uint64_t totalEntryBytes = static_cast<uint64_t>(maxEntries) * gpt.sizeOfPartitionEntry;
                     const uint64_t entrySectors = (totalEntryBytes + 511u) / 512u;
                     std::vector<uint8_t> peBuf(static_cast<size_t>(entrySectors * 512u), 0);
@@ -517,6 +519,13 @@ public:
         volumeMajorVersion_ = 3;
         volumeMinorVersion_ = 1;
         mftRuns_.clear();
+        mftBitmapRuns_.clear();
+        mftBitmap_.clear();
+        mftBitmapNonResident_ = false;
+        mftBitmapDataSize_ = 0;
+        mftBitmapAllocSize_ = 0;
+        protectedSystemRuns_.clear();
+        rootSystemIndexEntries_.clear();
         bitmapRuns_.clear();
         clusterBitmap_.clear();
         bitmapDataSize_ = 0;
@@ -546,7 +555,7 @@ public:
             return Status::CorruptVolume;
         }
 
-        // Extract $MFT #0's non-resident $DATA runlist & total record count
+        // Extract $MFT #0's non-resident $DATA runlist, total record count, and $BITMAP (0xB0)
         {
             MftRecordHeader hdr0{};
             std::memcpy(&hdr0, mft0.data(), sizeof(hdr0));
@@ -568,7 +577,29 @@ public:
                     if (nr.dataSize > 0) {
                         mftRecordCount_ = nr.dataSize / mftRecordSize_;
                     }
-                    break;
+                } else if (ah.type == ATTR_BITMAP && ah.nameLength == 0) {
+                    if (ah.nonResident != 0 && ah.length >= sizeof(NonResidentAttributeHeader)) {
+                        NonResidentAttributeHeader nr{};
+                        std::memcpy(&nr, mft0.data() + off, sizeof(nr));
+                        if (nr.runListOffset < ah.length &&
+                            RunListEngine::parseRunList(mft0.data() + off + nr.runListOffset,
+                                                        ah.length - nr.runListOffset, mftBitmapRuns_)) {
+                            mftBitmapNonResident_ = true;
+                            mftBitmapDataSize_ = nr.dataSize ? nr.dataSize : nr.allocatedSize;
+                            mftBitmapAllocSize_ = nr.allocatedSize;
+                            readNonResidentRunsLocked(mftBitmapRuns_, mftBitmapDataSize_, mftBitmap_);
+                        }
+                    } else if (ah.nonResident == 0 && ah.length >= sizeof(ResidentAttributeHeader)) {
+                        ResidentAttributeHeader res{};
+                        std::memcpy(&res, mft0.data() + off, sizeof(res));
+                        if (res.valueOffset <= ah.length && res.valueLength <= ah.length - res.valueOffset) {
+                            mftBitmapNonResident_ = false;
+                            mftBitmapDataSize_ = res.valueLength;
+                            mftBitmapAllocSize_ = res.valueLength;
+                            mftBitmap_.assign(mft0.data() + off + res.valueOffset,
+                                              mft0.data() + off + res.valueOffset + res.valueLength);
+                        }
+                    }
                 }
                 off += ah.length;
             }
@@ -579,6 +610,13 @@ public:
             }
             if (mftRecordCount_ < MFT_REC_USER_START) {
                 mftRecordCount_ = 64;
+            }
+            const size_t minMftBmBytes = align8((std::max)(static_cast<size_t>((mftRecordCount_ + 7u) / 8u), size_t(8)));
+            if (mftBitmap_.size() < minMftBmBytes) {
+                mftBitmap_.resize(minMftBmBytes, 0);
+            }
+            for (uint64_t r = 0; r < MFT_REC_USER_START; ++r) {
+                setMftRecordBitLocked(r, true);
             }
         }
 
@@ -698,6 +736,19 @@ public:
                         break;
                     }
                     off += ah.length;
+                }
+            }
+        }
+
+        // Collect non-resident cluster runs of all system metadata records (#0..#15, excluding Root #5)
+        // so allocator / reclamation can never touch $Boot, $AttrDef, $BadClus, $Secure, $UpCase, $Extend, etc.
+        for (uint64_t sysRec = 0; sysRec < MFT_REC_USER_START; ++sysRec) {
+            if (sysRec == MFT_REC_ROOT) continue;
+            std::vector<DataRun> sysRuns;
+            collectRecordNonResidentRunsLocked(sysRec, true, sysRuns);
+            for (const auto& sr : sysRuns) {
+                if (sr.lcnOffset >= 0 && sr.clusterCount > 0) {
+                    protectedSystemRuns_.push_back(sr);
                 }
             }
         }
@@ -1938,15 +1989,76 @@ private:
         return (clusterBitmap_[byteIdx] & static_cast<uint8_t>(1u << (cluster & 7u))) != 0;
     }
 
+    void setMftRecordBitLocked(uint64_t recNum, bool used) {
+        const size_t byteIdx = static_cast<size_t>(recNum >> 3u);
+        if (byteIdx >= mftBitmap_.size()) {
+            if (!used) return;
+            mftBitmap_.resize(align8(byteIdx + 1u), 0);
+        }
+        const uint8_t mask = static_cast<uint8_t>(1u << (recNum & 7u));
+        if (used) {
+            mftBitmap_[byteIdx] |= mask;
+        } else {
+            mftBitmap_[byteIdx] &= static_cast<uint8_t>(~mask);
+        }
+    }
+
+    bool isMftRecordBitSetLocked(uint64_t recNum) const noexcept {
+        const size_t byteIdx = static_cast<size_t>(recNum >> 3u);
+        if (byteIdx >= mftBitmap_.size()) return false;
+        return (mftBitmap_[byteIdx] & static_cast<uint8_t>(1u << (recNum & 7u))) != 0;
+    }
+
+    Status flushMftBitmapToDiskLocked() {
+        if (!activeDeviceLocked()) return Status::Success;
+        if (mftBitmapNonResident_ && !mftBitmapRuns_.empty()) {
+            uint64_t totalClus = 0;
+            for (const auto& r : mftBitmapRuns_) totalClus += r.clusterCount;
+            const uint64_t capBytes = totalClus * clusterSize_;
+            if (mftBitmap_.size() > capBytes) {
+                const uint64_t extraClus = (mftBitmap_.size() - capBytes + clusterSize_ - 1u) / clusterSize_;
+                std::vector<DataRun> extraRuns;
+                if (!allocateClustersLocked(extraClus, extraRuns)) return Status::DiskFull;
+                mftBitmapRuns_.insert(mftBitmapRuns_.end(), extraRuns.begin(), extraRuns.end());
+                mftBitmapAllocSize_ = (totalClus + extraClus) * clusterSize_;
+                mftBitmapDataSize_ = mftBitmap_.size();
+                Status st = writeRunsDataLocked(mftBitmapRuns_, mftBitmap_.data(), mftBitmap_.size());
+                if (!IsSuccess(st)) return st;
+                return writeMftSelfRecordLocked();
+            }
+            const size_t writeLen = static_cast<size_t>((std::min)(static_cast<uint64_t>(mftBitmap_.size()), capBytes));
+            Status st = writeRunsDataLocked(mftBitmapRuns_, mftBitmap_.data(), writeLen);
+            if (!IsSuccess(st)) return st;
+            if (mftBitmap_.size() > mftBitmapDataSize_) {
+                mftBitmapDataSize_ = mftBitmap_.size();
+                return writeMftSelfRecordLocked();
+            }
+            return Status::Success;
+        }
+        return writeMftSelfRecordLocked();
+    }
+
     bool isProtectedMetadataClusterLocked(uint64_t cluster) const noexcept {
-        if (cluster < mftStartLcn_ || cluster >= totalClusters_ - 1) return true;
+        if (cluster < bootClusters_ || cluster >= totalClusters_ - 1) return true;
         for (const auto& r : mftRuns_) {
             if (r.lcnOffset >= 0) {
                 const uint64_t s = static_cast<uint64_t>(r.lcnOffset);
                 if (cluster >= s && cluster < s + r.clusterCount) return true;
             }
         }
+        for (const auto& r : mftBitmapRuns_) {
+            if (r.lcnOffset >= 0) {
+                const uint64_t s = static_cast<uint64_t>(r.lcnOffset);
+                if (cluster >= s && cluster < s + r.clusterCount) return true;
+            }
+        }
         for (const auto& r : bitmapRuns_) {
+            if (r.lcnOffset >= 0) {
+                const uint64_t s = static_cast<uint64_t>(r.lcnOffset);
+                if (cluster >= s && cluster < s + r.clusterCount) return true;
+            }
+        }
+        for (const auto& r : protectedSystemRuns_) {
             if (r.lcnOffset >= 0) {
                 const uint64_t s = static_cast<uint64_t>(r.lcnOffset);
                 if (cluster >= s && cluster < s + r.clusterCount) return true;
@@ -2036,10 +2148,11 @@ private:
 
         // Pass 1: Prefer a single contiguous extent
         const uint64_t usableLimit = totalClusters_ - 1; // Reserve last cluster for backup boot sector
+        const uint64_t searchStart = (std::max)(bootClusters_, static_cast<uint64_t>(2u));
         uint64_t runStart = 0;
         uint64_t runLen = 0;
-        for (uint64_t c = mftStartLcn_; c < usableLimit; ++c) {
-            if (!isClusterUsedLocked(c)) {
+        for (uint64_t c = searchStart; c < usableLimit; ++c) {
+            if (!isClusterUsedLocked(c) && !isProtectedMetadataClusterLocked(c)) {
                 if (runLen == 0) runStart = c;
                 ++runLen;
                 if (runLen >= clusterCount) {
@@ -2059,8 +2172,8 @@ private:
         std::vector<DataRun> multiRuns;
         uint64_t curStart = 0;
         uint64_t curLen = 0;
-        for (uint64_t c = mftStartLcn_; c < usableLimit && remaining > 0; ++c) {
-            if (!isClusterUsedLocked(c)) {
+        for (uint64_t c = searchStart; c < usableLimit && remaining > 0; ++c) {
+            if (!isClusterUsedLocked(c) && !isProtectedMetadataClusterLocked(c)) {
                 if (curLen == 0) curStart = c;
                 ++curLen;
                 --remaining;
@@ -2170,6 +2283,8 @@ private:
             std::memcpy(recBuf.data(), &hdr, sizeof(hdr));
         }
         writeMftRecordSealedLocked(recordNumber, recBuf);
+        setMftRecordBitLocked(recordNumber, false);
+        flushMftBitmapToDiskLocked();
     }
 
     bool allocateMftRecordSlotLocked(uint64_t& outRecNum) {
@@ -2178,7 +2293,9 @@ private:
 
         for (uint64_t r = MFT_REC_USER_START; r < limit; ++r) {
             if (records_.contains(r)) continue;
+            if (isMftRecordBitSetLocked(r)) continue;
             if (!activeDeviceLocked()) {
+                setMftRecordBitLocked(r, true);
                 outRecNum = r;
                 return true;
             }
@@ -2187,6 +2304,11 @@ private:
             MftRecordHeader hdr{};
             std::memcpy(&hdr, raw.data(), sizeof(hdr));
             if (hdr.magic != NTFS_FILE_SIGNATURE || (hdr.flags & MFT_RECORD_IN_USE) == 0) {
+                setMftRecordBitLocked(r, true);
+                if (!IsSuccess(flushMftBitmapToDiskLocked())) {
+                    setMftRecordBitLocked(r, false);
+                    return false;
+                }
                 outRecNum = r;
                 return true;
             }
@@ -2222,7 +2344,13 @@ private:
             uint64_t totalMftClus = 0;
             for (const auto& r : mftRuns_) totalMftClus += r.clusterCount;
             mftRecordCount_ = (totalMftClus * clusterSize_) / mftRecordSize_;
+            setMftRecordBitLocked(oldCount, true);
+            if (!IsSuccess(flushMftBitmapToDiskLocked())) {
+                setMftRecordBitLocked(oldCount, false);
+                return false;
+            }
             if (!IsSuccess(writeMftSelfRecordLocked())) {
+                setMftRecordBitLocked(oldCount, false);
                 return false;
             }
             outRecNum = oldCount;
@@ -2230,6 +2358,7 @@ private:
         }
 
         outRecNum = nextRecordNumber_++;
+        setMftRecordBitLocked(outRecNum, true);
         return true;
     }
 
@@ -2272,7 +2401,8 @@ private:
         std::wstring_view leafName,
         uint64_t allocSize,
         uint64_t realSize,
-        uint32_t fileAttrs
+        uint32_t fileAttrs,
+        uint16_t parentSeq = 1
     ) {
         const size_t nameUnits = (std::min)(leafName.size(), size_t(255));
         const uint32_t valLen = static_cast<uint32_t>(sizeof(FileNameAttrHeader) + nameUnits * 2u);
@@ -2291,7 +2421,7 @@ private:
         std::memcpy(recBuf.data() + pos, &res, sizeof(res));
 
         FileNameAttrHeader fn{};
-        fn.parentDirectory = makeFileReference(parentMftRec, 1);
+        fn.parentDirectory = makeFileReference(parentMftRec, parentSeq > 0 ? parentSeq : 1u);
         fn.creationTime = NTFS_DEFAULT_FILETIME;
         fn.modificationTime = NTFS_DEFAULT_FILETIME;
         fn.mftChangeTime = NTFS_DEFAULT_FILETIME;
@@ -2435,29 +2565,47 @@ private:
         uint64_t totalMftClus = 0;
         for (const auto& r : mftRuns_) totalMftClus += r.clusterCount;
         const uint64_t mftBytes = totalMftClus * clusterSize_;
+        const uint16_t rootSeq = readCurrentSequenceNumberLocked(MFT_REC_ROOT);
+        const uint16_t mftSeq = readCurrentSequenceNumberLocked(MFT_REC_MFT);
 
         if (!appendStandardInfoAttr(recBuf, pos, nextId, 0x06)) return Status::CorruptVolume;
-        if (!appendFileNameAttr(recBuf, pos, nextId, MFT_REC_ROOT, L"$MFT", mftBytes, mftBytes, 0x06)) {
+        if (!appendFileNameAttr(recBuf, pos, nextId, MFT_REC_ROOT, L"$MFT", mftBytes, mftBytes, 0x06, rootSeq)) {
             return Status::CorruptVolume;
         }
         if (!appendNonResidentAttr(recBuf, pos, nextId, ATTR_DATA, L"", mftRuns_, mftBytes, mftBytes, mftBytes)) {
             return Status::CorruptVolume;
         }
 
-        // Resident MFT record allocation $BITMAP (0xB0)
-        const size_t mftBmBytes = static_cast<size_t>((std::min)((mftRecordCount_ + 7u) / 8u, static_cast<uint64_t>(256u)));
-        std::vector<uint8_t> mftBm(align8((std::max)(mftBmBytes, size_t(8))), 0);
-        for (uint64_t r = 0; r < 16 && (r >> 3u) < mftBm.size(); ++r) {
-            mftBm[static_cast<size_t>(r >> 3u)] |= static_cast<uint8_t>(1u << (r & 7u));
-        }
-        for (const auto& [num, _] : records_) {
-            if ((num >> 3u) < mftBm.size()) {
-                mftBm[static_cast<size_t>(num >> 3u)] |= static_cast<uint8_t>(1u << (num & 7u));
+        // Preserve non-resident $MFT::$BITMAP on volumes formatted by mkfs.ntfs / Windows;
+        // otherwise serialize resident $MFT::$BITMAP for TitanNTFS-formatted volumes.
+        if (mftBitmapNonResident_ && !mftBitmapRuns_.empty()) {
+            uint64_t bmClus = 0;
+            for (const auto& r : mftBitmapRuns_) bmClus += r.clusterCount;
+            const uint64_t allocBytes = bmClus * clusterSize_;
+            const uint64_t minDataBytes = align8((std::max)(static_cast<uint64_t>((mftRecordCount_ + 7u) / 8u), static_cast<uint64_t>(8u)));
+            const uint64_t realBytes = (std::min)((std::max)(mftBitmapDataSize_, minDataBytes), allocBytes);
+            if (!appendNonResidentAttr(recBuf, pos, nextId, ATTR_BITMAP, L"", mftBitmapRuns_, allocBytes, realBytes, realBytes)) {
+                return Status::CorruptVolume;
             }
+        } else {
+            const size_t minBmBytes = align8((std::max)(static_cast<size_t>((mftRecordCount_ + 7u) / 8u), size_t(8)));
+            const size_t mftBmBytes = (std::min)((std::max)(minBmBytes, mftBitmap_.size()), size_t(256));
+            std::vector<uint8_t> mftBm(align8(mftBmBytes), 0);
+            if (!mftBitmap_.empty()) {
+                std::memcpy(mftBm.data(), mftBitmap_.data(), (std::min)(mftBm.size(), mftBitmap_.size()));
+            }
+            for (uint64_t r = 0; r < 16 && (r >> 3u) < mftBm.size(); ++r) {
+                mftBm[static_cast<size_t>(r >> 3u)] |= static_cast<uint8_t>(1u << (r & 7u));
+            }
+            for (const auto& [num, _] : records_) {
+                if ((num >> 3u) < mftBm.size()) {
+                    mftBm[static_cast<size_t>(num >> 3u)] |= static_cast<uint8_t>(1u << (num & 7u));
+                }
+            }
+            appendResidentAttr(recBuf, pos, nextId, ATTR_BITMAP, L"", mftBm.data(), mftBm.size());
         }
-        appendResidentAttr(recBuf, pos, nextId, ATTR_BITMAP, L"", mftBm.data(), mftBm.size());
 
-        finalizeMftHeaderLocked(recBuf, pos, MFT_REC_MFT, MFT_RECORD_IN_USE, nextId, 1);
+        finalizeMftHeaderLocked(recBuf, pos, MFT_REC_MFT, MFT_RECORD_IN_USE, nextId, mftSeq);
         return writeMftRecordSealedLocked(MFT_REC_MFT, recBuf);
     }
 
@@ -2627,8 +2775,9 @@ private:
             }
 
             const uint64_t primaryAllocSize = prepared.empty() ? 0 : prepared[0].allocSize;
+            const uint16_t parentSeq = readCurrentSequenceNumberLocked(parentMftRec);
             if (!appendFileNameAttr(recBuf, pos, nextId, parentMftRec, leaf,
-                                    primaryAllocSize, rec.primaryData.size(), rec.attributes)) {
+                                    primaryAllocSize, rec.primaryData.size(), rec.attributes, parentSeq)) {
                 freeClustersLocked(newlyAllocated);
                 return Status::CorruptVolume;
             }
@@ -2686,7 +2835,7 @@ private:
         std::memcpy(buf.data(), &ie, sizeof(ie));
 
         FileNameAttrHeader fn{};
-        fn.parentDirectory = makeFileReference(parentMftRec, 1);
+        fn.parentDirectory = makeFileReference(parentMftRec, readCurrentSequenceNumberLocked(parentMftRec));
         fn.creationTime = NTFS_DEFAULT_FILETIME;
         fn.modificationTime = NTFS_DEFAULT_FILETIME;
         fn.mftChangeTime = NTFS_DEFAULT_FILETIME;
@@ -2716,31 +2865,37 @@ private:
         const uint64_t parentMft = (dirRecNum == MFT_REC_ROOT)
                                        ? MFT_REC_ROOT
                                        : findDirectoryRecordNumberLocked(getParentPath(dirRec.fileName));
+        const uint16_t parentSeq = (dirRecNum == MFT_REC_ROOT) ? seqNum : readCurrentSequenceNumberLocked(parentMft);
         const std::wstring dirLeaf = (dirRecNum == MFT_REC_ROOT) ? std::wstring(L".") : getLeafName(dirRec.fileName);
 
-        // Gather & sort child entries case-insensitively by leaf name (NTFS COLLATION_FILENAME)
-        struct ChildItem {
+        // Gather & sort all child entries (including preserved NTFS system entries in Root #5)
+        // case-insensitively by leaf name (NTFS COLLATION_FILENAME)
+        struct DirEntryBlob {
             std::wstring leaf;
-            const NtfsFileRecord* rec;
+            std::vector<uint8_t> bytes;
         };
-        std::vector<ChildItem> children;
-        children.reserve(dirRec.childNames.size());
-        for (const auto& childPath : dirRec.childNames) {
-            if (const NtfsFileRecord* c = findRecordByPathLocked(childPath)) {
-                children.push_back({getLeafName(c->fileName), c});
+        std::vector<DirEntryBlob> allEntries;
+        allEntries.reserve(dirRec.childNames.size() + (dirRecNum == MFT_REC_ROOT ? rootSystemIndexEntries_.size() : 0));
+        if (dirRecNum == MFT_REC_ROOT) {
+            for (const auto& sysEnt : rootSystemIndexEntries_) {
+                allEntries.push_back({sysEnt.leafName, sysEnt.rawEntryBytes});
             }
         }
-        std::sort(children.begin(), children.end(), [](const ChildItem& a, const ChildItem& b) {
+        for (const auto& childPath : dirRec.childNames) {
+            if (const NtfsFileRecord* c = findRecordByPathLocked(childPath)) {
+                allEntries.push_back({getLeafName(c->fileName), buildIndexEntryBytesLocked(dirRecNum, *c)});
+            }
+        }
+        std::sort(allEntries.begin(), allEntries.end(), [](const DirEntryBlob& a, const DirEntryBlob& b) {
             return lessIgnoreCase(a.leaf, b.leaf);
         });
 
         std::vector<std::vector<uint8_t>> encodedEntries;
-        encodedEntries.reserve(children.size());
+        encodedEntries.reserve(allEntries.size());
         size_t totalChildEntryBytes = 0;
-        for (const auto& ch : children) {
-            auto e = buildIndexEntryBytesLocked(dirRecNum, *ch.rec);
-            totalChildEntryBytes += e.size();
-            encodedEntries.push_back(std::move(e));
+        for (auto& e : allEntries) {
+            totalChildEntryBytes += e.bytes.size();
+            encodedEntries.push_back(std::move(e.bytes));
         }
 
         // Build base directory MFT record ($STANDARD_INFORMATION + $FILE_NAME)
@@ -2752,7 +2907,7 @@ private:
             return Status::CorruptVolume;
         }
         if (!appendFileNameAttr(recBuf, pos, nextId, parentMft, dirLeaf, 0, 0,
-                                NTFS_FILE_ATTR_DIRECTORY_INDEX | (dirRec.attributes & ~0x10u))) {
+                                NTFS_FILE_ATTR_DIRECTORY_INDEX | (dirRec.attributes & ~0x10u), parentSeq)) {
             return Status::CorruptVolume;
         }
 
@@ -2809,26 +2964,13 @@ private:
         const uint32_t entriesOffFromIh = static_cast<uint32_t>(firstEntryAbs - offsetof(IndxBlockHeader, indexHeader));
         const uint64_t vcnPerBlock = (blkSize >= clusterSize_) ? (blkSize / clusterSize_) : (blkSize / NTFS_SECTOR_SIZE);
 
+        // Build 4096-byte USA-sealed INDX blocks and matching B-tree root separator keys when >1 block
         std::vector<std::vector<uint8_t>> indxBlocks;
-        size_t idx = 0;
-        while (idx < encodedEntries.size() || indxBlocks.empty()) {
-            std::vector<uint8_t> blk(blkSize, 0);
-            size_t curAbs = firstEntryAbs;
+        std::vector<std::vector<uint8_t>> rootSeparators;
+        const size_t maxRootSepBudget = (mftRecordSize_ > pos + 320u) ? (mftRecordSize_ - pos - 320u) : 0u;
+        size_t rootSepBytesUsed = 0;
 
-            while (idx < encodedEntries.size()) {
-                const auto& ent = encodedEntries[idx];
-                if (curAbs + ent.size() + sizeof(IndexEntryHeader) > blkSize) {
-                    if (curAbs == firstEntryAbs) {
-                        // Single entry larger than block (impossible for <=255-char name, skip guard)
-                        ++idx;
-                    }
-                    break;
-                }
-                std::memcpy(blk.data() + curAbs, ent.data(), ent.size());
-                curAbs += ent.size();
-                ++idx;
-            }
-
+        auto sealIndxBlock = [&](std::vector<uint8_t>& blk, size_t curAbs, uint64_t blockVcn) -> bool {
             IndexEntryHeader endEnt{};
             endEnt.entryLength = sizeof(IndexEntryHeader);
             endEnt.flags = NTFS_INDEX_ENTRY_END;
@@ -2840,17 +2982,69 @@ private:
             ibh.usaOffset = usaOffset;
             ibh.usaCount = usaCount;
             ibh.lsn = 200u + dirRecNum;
-            ibh.indexBlockVcn = static_cast<uint64_t>(indxBlocks.size()) * vcnPerBlock;
+            ibh.indexBlockVcn = blockVcn;
             ibh.indexHeader.entriesOffset = entriesOffFromIh;
             ibh.indexHeader.totalEntriesSize = static_cast<uint32_t>(curAbs - offsetof(IndxBlockHeader, indexHeader));
             ibh.indexHeader.allocatedSize = static_cast<uint32_t>(blkSize - offsetof(IndxBlockHeader, indexHeader));
             ibh.indexHeader.flags = 0;
             std::memcpy(blk.data(), &ibh, sizeof(ibh));
 
-            if (!UsaEngine::generateBlockFixups(blk.data(), blkSize, usaOffset, nextUsnLocked(), NTFS_SECTOR_SIZE)) {
+            return UsaEngine::generateBlockFixups(blk.data(), blkSize, usaOffset, nextUsnLocked(), NTFS_SECTOR_SIZE);
+        };
+
+        size_t idx = 0;
+        while (idx < encodedEntries.size() || indxBlocks.empty()) {
+            std::vector<uint8_t> blk(blkSize, 0);
+            size_t curAbs = firstEntryAbs;
+            const size_t blockStartIdx = idx;
+            size_t prevAbs = firstEntryAbs;
+
+            while (idx < encodedEntries.size()) {
+                const auto& ent = encodedEntries[idx];
+                if (curAbs + ent.size() + sizeof(IndexEntryHeader) > blkSize) {
+                    if (curAbs == firstEntryAbs) {
+                        ++idx;
+                    }
+                    break;
+                }
+                prevAbs = curAbs;
+                std::memcpy(blk.data() + curAbs, ent.data(), ent.size());
+                curAbs += ent.size();
+                ++idx;
+            }
+
+            // If exactly 1 entry remains after this block, hold back the last entry of this block
+            // as the B-tree separator so the final INDX block is non-empty and every block has a valid key!
+            if (idx < encodedEntries.size() && idx + 1 == encodedEntries.size() && idx > blockStartIdx + 1) {
+                --idx;
+                std::memset(blk.data() + prevAbs, 0, curAbs - prevAbs);
+                curAbs = prevAbs;
+            }
+
+            const uint64_t thisVcn = static_cast<uint64_t>(indxBlocks.size()) * vcnPerBlock;
+            if (!sealIndxBlock(blk, curAbs, thisVcn)) {
                 return Status::CorruptVolume;
             }
             indxBlocks.push_back(std::move(blk));
+
+            // Promote next entry as B-tree separator in $INDEX_ROOT pointing to thisVcn if more entries follow
+            if (idx < encodedEntries.size()) {
+                const auto& sepSrc = encodedEntries[idx];
+                const size_t sepLen = sepSrc.size() + sizeof(uint64_t);
+                if (rootSepBytesUsed + sepLen <= maxRootSepBudget && idx + 1 < encodedEntries.size()) {
+                    std::vector<uint8_t> sep(sepLen, 0);
+                    std::memcpy(sep.data(), sepSrc.data(), sepSrc.size());
+                    IndexEntryHeader sepHdr{};
+                    std::memcpy(&sepHdr, sep.data(), sizeof(sepHdr));
+                    sepHdr.entryLength = static_cast<uint16_t>(sepLen);
+                    sepHdr.flags |= NTFS_INDEX_ENTRY_NODE;
+                    std::memcpy(sep.data(), &sepHdr, sizeof(sepHdr));
+                    std::memcpy(sep.data() + sepSrc.size(), &thisVcn, sizeof(thisVcn));
+                    rootSeparators.push_back(std::move(sep));
+                    rootSepBytesUsed += sepLen;
+                    ++idx;
+                }
+            }
         }
 
         // Flatten all INDX blocks & allocate clusters for $INDEX_ALLOCATION
@@ -2878,27 +3072,36 @@ private:
             return wSt;
         }
 
-        // Write resident $INDEX_ROOT (pointing to sub-node VCN 0)
+        // Write resident $INDEX_ROOT (B-tree separators + trailing END node pointing to final INDX block VCN)
         {
             constexpr size_t subEndSize = sizeof(IndexEntryHeader) + sizeof(uint64_t); // 24 bytes
-            std::vector<uint8_t> irPayload(sizeof(IndexRootAttr) + subEndSize, 0);
+            const size_t entriesBytes = rootSepBytesUsed + subEndSize;
+            std::vector<uint8_t> irPayload(sizeof(IndexRootAttr) + entriesBytes, 0);
             IndexRootAttr ir{};
             ir.indexedAttrType = ATTR_FILE_NAME;
             ir.collationRule = 1;
             ir.indexBlockSize = indexBlockSize_;
             ir.clustersPerIndexBlock = cpi;
             ir.indexHeader.entriesOffset = sizeof(IndexHeader);
-            ir.indexHeader.totalEntriesSize = static_cast<uint32_t>(sizeof(IndexHeader) + subEndSize);
+            ir.indexHeader.totalEntriesSize = static_cast<uint32_t>(sizeof(IndexHeader) + entriesBytes);
             ir.indexHeader.allocatedSize = ir.indexHeader.totalEntriesSize;
             ir.indexHeader.flags = 0x01; // Large index (has $INDEX_ALLOCATION)
             std::memcpy(irPayload.data(), &ir, sizeof(ir));
 
+            size_t ePos = sizeof(IndexRootAttr);
+            for (const auto& sep : rootSeparators) {
+                std::memcpy(irPayload.data() + ePos, sep.data(), sep.size());
+                ePos += sep.size();
+            }
+
             IndexEntryHeader endEnt{};
             endEnt.entryLength = static_cast<uint16_t>(subEndSize);
             endEnt.flags = NTFS_INDEX_ENTRY_NODE | NTFS_INDEX_ENTRY_END;
-            std::memcpy(irPayload.data() + sizeof(IndexRootAttr), &endEnt, sizeof(endEnt));
-            const uint64_t subVcn = 0;
-            std::memcpy(irPayload.data() + sizeof(IndexRootAttr) + sizeof(IndexEntryHeader), &subVcn, sizeof(subVcn));
+            std::memcpy(irPayload.data() + ePos, &endEnt, sizeof(endEnt));
+            const uint64_t finalSubVcn = rootSeparators.empty()
+                                             ? 0ULL
+                                             : static_cast<uint64_t>(indxBlocks.size() - 1u) * vcnPerBlock;
+            std::memcpy(irPayload.data() + ePos + sizeof(IndexEntryHeader), &finalSubVcn, sizeof(finalSubVcn));
 
             if (!appendResidentAttr(recBuf, pos, nextId, ATTR_INDEX_ROOT, L"$I30",
                                     irPayload.data(), irPayload.size())) {
@@ -3012,6 +3215,16 @@ private:
         mftMirrClusters_ = mirrClus;
         mftRecordCount_ = initMftRecs;
         mftRuns_ = {{static_cast<int64_t>(mftLcn), mftClus}};
+        mftBitmapRuns_.clear();
+        mftBitmapNonResident_ = false;
+        mftBitmapDataSize_ = align8((std::max)(static_cast<size_t>((initMftRecs + 7u) / 8u), size_t(8)));
+        mftBitmapAllocSize_ = mftBitmapDataSize_;
+        mftBitmap_.assign(static_cast<size_t>(mftBitmapDataSize_), 0);
+        for (uint64_t r = 0; r < MFT_REC_USER_START; ++r) {
+            setMftRecordBitLocked(r, true);
+        }
+        protectedSystemRuns_.clear();
+        rootSystemIndexEntries_.clear();
         bitmapRuns_ = {{static_cast<int64_t>(bmLcn), bmClus}};
         bitmapDataSize_ = bmBytes;
         nextRecordNumber_ = MFT_REC_USER_START;
@@ -3161,6 +3374,13 @@ private:
         bool isDirectory{false};
     };
 
+    struct PreservedIndexEntry {
+        uint64_t fileReference{0};
+        uint8_t nameNamespace{3};
+        std::wstring leafName;
+        std::vector<uint8_t> rawEntryBytes;
+    };
+
     void scanIndexEntriesBufferLocked(
         uint64_t dirMftRec,
         const uint8_t* ihBase,
@@ -3170,7 +3390,7 @@ private:
         std::unordered_map<uint64_t, DiscoveredNode>& discovered,
         std::queue<uint64_t>& dirQueue,
         std::unordered_set<uint64_t>& visitedDirs
-    ) const {
+    ) {
         if (entriesOffset > maxLimit) return;
         const size_t end = (std::min)(static_cast<size_t>(totalEntriesSize), maxLimit);
         size_t pos = entriesOffset;
@@ -3189,11 +3409,40 @@ private:
                 if (sizeof(FileNameAttrHeader) + nameBytes <= ie.keyLength &&
                     pos + sizeof(IndexEntryHeader) + sizeof(FileNameAttrHeader) + nameBytes <= end) {
                     const uint64_t childRec = ie.fileReference & 0x0000FFFFFFFFFFFFULL;
+                    std::wstring name = readUtf16Le(
+                        ihBase + pos + sizeof(IndexEntryHeader) + sizeof(FileNameAttrHeader),
+                        fn.nameLength
+                    );
+
+                    // Preserve native NTFS system directory entries in Root #5 ($MFT..$Extend)
+                    // so rewriting Root #5 on mkfs.ntfs / Windows volumes never drops metadata entries!
+                    if (dirMftRec == MFT_REC_ROOT && !name.empty() && name != L"." &&
+                        (childRec < MFT_REC_USER_START || name[0] == L'$')) {
+                        const uint16_t cleanLen = static_cast<uint16_t>(align8(sizeof(IndexEntryHeader) + ie.keyLength));
+                        if (cleanLen <= ie.entryLength) {
+                            bool dup = false;
+                            for (const auto& existing : rootSystemIndexEntries_) {
+                                if (existing.fileReference == ie.fileReference &&
+                                    existing.nameNamespace == fn.nameNamespace &&
+                                    existing.leafName == name) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (!dup) {
+                                std::vector<uint8_t> cleanEntry(cleanLen, 0);
+                                std::memcpy(cleanEntry.data(), ihBase + pos, sizeof(IndexEntryHeader) + ie.keyLength);
+                                IndexEntryHeader cleanIe{};
+                                std::memcpy(&cleanIe, cleanEntry.data(), sizeof(cleanIe));
+                                cleanIe.entryLength = cleanLen;
+                                cleanIe.flags &= static_cast<uint16_t>(~NTFS_INDEX_ENTRY_NODE);
+                                std::memcpy(cleanEntry.data(), &cleanIe, sizeof(cleanIe));
+                                rootSystemIndexEntries_.push_back({ie.fileReference, fn.nameNamespace, name, std::move(cleanEntry)});
+                            }
+                        }
+                    }
+
                     if (childRec >= MFT_REC_USER_START && fn.nameNamespace != 2) {
-                        std::wstring name = readUtf16Le(
-                            ihBase + pos + sizeof(IndexEntryHeader) + sizeof(FileNameAttrHeader),
-                            fn.nameLength
-                        );
                         if (!name.empty() && name != L"." && name[0] != L'$') {
                             bool isDir = (fn.fileAttributes & NTFS_FILE_ATTR_DIRECTORY_INDEX) != 0;
                             // Confirm from target MFT record header
@@ -3419,7 +3668,7 @@ private:
                     ah.length >= sizeof(ResidentAttributeHeader)) {
                     ResidentAttributeHeader res{};
                     std::memcpy(&res, recBuf.data() + off, sizeof(res));
-                    if (res.valueLength >= 36 && res.valueOffset + 36 <= ah.length) {
+                    if (res.valueLength >= 36u && static_cast<uint32_t>(res.valueOffset) + 36u <= ah.length) {
                         uint32_t dosAttr = 0;
                         std::memcpy(&dosAttr, recBuf.data() + off + res.valueOffset + 32, sizeof(dosAttr));
                         rec.attributes = dosAttr;
@@ -3516,6 +3765,13 @@ private:
     uint16_t usnCounter_{1};
 
     std::vector<DataRun> mftRuns_;
+    std::vector<DataRun> mftBitmapRuns_;
+    std::vector<uint8_t> mftBitmap_;
+    bool mftBitmapNonResident_{false};
+    uint64_t mftBitmapDataSize_{0};
+    uint64_t mftBitmapAllocSize_{0};
+    std::vector<DataRun> protectedSystemRuns_;
+    std::vector<PreservedIndexEntry> rootSystemIndexEntries_;
     std::vector<DataRun> bitmapRuns_;
     std::vector<uint8_t> clusterBitmap_;
     uint64_t bitmapDataSize_{0};

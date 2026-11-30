@@ -96,3 +96,89 @@ jobs:
           ./build/titanntfs_tests
           ./build/titanntfs_format test_ntfs.img --size 64
           ./build/titanntfs_check test_ntfs.img
+
+  asan-ubsan-interop:
+    name: ASan + UBSan & Real mkfs.ntfs Golden-Image Interop (Ubuntu)
+    runs-on: ubuntu-latest
+    needs: clean-room-audit
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Toolchain & ntfs-3g
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-13 ninja-build ntfs-3g
+
+      - name: Configure & Build (ASan + UBSan)
+        run: |
+          cmake -B build-asan -G "Ninja" \
+            -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1 -Wall -Wextra" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-asan
+
+      - name: Run CTest under ASan + UBSan
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          ctest --test-dir build-asan --output-on-failure
+
+      - name: Real Linux mkfs.ntfs Golden-Image Cross-Engine Interop
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          set -euo pipefail
+          WORKDIR=$(mktemp -d)
+          trap 'rm -rf "$WORKDIR"' EXIT
+
+          truncate -s 32M "$WORKDIR/golden_ntfs.img"
+          mkfs.ntfs -F -f -c 4096 -L TITAN_NTFS "$WORKDIR/golden_ntfs.img"
+
+          echo "=== Step 1: Mount & scrub genuine mkfs.ntfs image under ASan+UBSan ==="
+          ./build-asan/titanntfs_check "$WORKDIR/golden_ntfs.img"
+
+          echo "=== Step 2: Populate directory, resident file, and >16 KiB non-resident file via TitanNTFS ==="
+          printf 'Hello from TitanNTFS on real mkfs.ntfs volume!\n' > "$WORKDIR/small.txt"
+          WORKDIR_BIN="$WORKDIR/big.bin" python3 -c '
+          import os
+          with open(os.environ["WORKDIR_BIN"], "wb") as f:
+              f.write(bytes(((i * 53 + 7) & 0xFF) for i in range(24576 + 113)))
+          '
+
+          ./build-asan/titanntfs_check "$WORKDIR/golden_ntfs.img" --mkdir /interop
+          ./build-asan/titanntfs_check "$WORKDIR/golden_ntfs.img" --put "$WORKDIR/small.txt" /hello.txt
+          ./build-asan/titanntfs_check "$WORKDIR/golden_ntfs.img" --put "$WORKDIR/big.bin" /interop/payload.bin
+
+          echo "=== Step 3: Cold remount & byte-exact readback verification ==="
+          ./build-asan/titanntfs_check "$WORKDIR/golden_ntfs.img"
+          ./build-asan/titanntfs_check "$WORKDIR/golden_ntfs.img" --ls /
+          ./build-asan/titanntfs_check "$WORKDIR/golden_ntfs.img" --ls /interop
+
+          ./build-asan/titanntfs_check "$WORKDIR/golden_ntfs.img" --cat /hello.txt > "$WORKDIR/read_small.txt"
+          cmp "$WORKDIR/small.txt" "$WORKDIR/read_small.txt"
+
+          ./build-asan/titanntfs_check "$WORKDIR/golden_ntfs.img" --cat /interop/payload.bin > "$WORKDIR/read_big.bin"
+          cmp "$WORKDIR/big.bin" "$WORKDIR/read_big.bin"
+
+          echo "=== Step 4: Genuine ntfs-3g cross-engine validation (ntfsfix & ntfsls/ntfscat) ==="
+          ntfsfix -n "$WORKDIR/golden_ntfs.img"
+          ntfsfix "$WORKDIR/golden_ntfs.img"
+          if command -v ntfsls >/dev/null 2>&1; then
+            ntfsls -f "$WORKDIR/golden_ntfs.img"
+          fi
+          if command -v ntfscat >/dev/null 2>&1; then
+            ntfscat -f "$WORKDIR/golden_ntfs.img" /hello.txt > "$WORKDIR/ntfscat_small.txt"
+            cmp "$WORKDIR/small.txt" "$WORKDIR/ntfscat_small.txt"
+            ntfscat -f "$WORKDIR/golden_ntfs.img" /interop/payload.bin > "$WORKDIR/ntfscat_big.bin"
+            cmp "$WORKDIR/big.bin" "$WORKDIR/ntfscat_big.bin"
+          fi
+
+          echo "=== Step 5: Final TitanNTFS check after ntfsfix ==="
+          ./build-asan/titanntfs_check "$WORKDIR/golden_ntfs.img"
+          echo "[+] Genuine mkfs.ntfs <-> TitanNTFS <-> ntfs-3g bidirectional interop 100% verified!"
