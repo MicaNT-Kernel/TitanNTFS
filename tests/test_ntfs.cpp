@@ -275,8 +275,9 @@ void Test_Hardening_Regressions() {
 
     // 1. LZ4 tiny inputs (< 12 bytes) & crafted invalid offsets
     for (size_t sz = 0; sz <= 16; ++sz) {
-        std::vector<uint8_t> raw(sz);
-        for (size_t i = 0; i < sz; ++i) raw[i] = static_cast<uint8_t>('a' + i);
+        std::vector<uint8_t> raw;
+        raw.reserve(sz);
+        for (size_t i = 0; i < sz; ++i) raw.push_back(static_cast<uint8_t>('a' + i));
         std::vector<uint8_t> comp;
         titanntfs::CompressionEngine::CompressLZ4(raw, comp);
         std::vector<uint8_t> decomp(sz, 0xCC);
@@ -911,6 +912,882 @@ void Test_Gpt_And_MicaNT_Interop() {
     std::cout << "    [PASS] GPT + NTFS 3.1 partition discovery & interop verified\n";
 }
 
+// ============================================================================
+// WAVE-9 DEEP STRESS & FUZZ TESTS (TitanNTFS)
+// ============================================================================
+
+void Test_Wave9_Fragmented_RunList_And_Fuzz() {
+    std::cout << "[*] Running Test_Wave9_Fragmented_RunList_And_Fuzz...\n";
+
+    // Part A: Extreme multi-extent + sparse RunList encode/decode round-trip & malformed/truncated fuzzing
+    {
+        const std::vector<titanntfs::DataRun> extremeRuns = {
+            {0, 1},                         // LCN 0
+            {127, 3},                       // +127 (1-byte signed max)
+            {255, 2},                       // +128 (needs 2-byte signed 0x80 0x00)
+            {-1, 5},                        // sparse run (must not alter prevLcn=255)
+            {127, 4},                       // -128 (1-byte signed min 0x80)
+            {255, 1},                       // +128
+            {126, 7},                       // -129 (needs 2-byte signed 0x7F 0xFF)
+            {126, 2},                       // 0 delta
+            {-1, 1024},                     // large sparse run
+            {32894, 16},                    // +32768 (needs 3-byte signed)
+            {126, 9},                       // -32768 (2-byte signed min)
+            {0x00123456789ABCDELL, 64},     // large 7/8-byte positive jump
+            {10, 12},                       // large 7/8-byte negative jump
+            {-1, 1},                        // trailing sparse run
+            {500000, 255}                   // positive jump after sparse
+        };
+
+        std::vector<uint8_t> encoded;
+        ASSERT_TRUE(titanntfs::RunListEngine::encodeRunList(extremeRuns, encoded),
+                    "encodeRunList extreme multi-extent + sparse runs must succeed");
+
+        std::vector<titanntfs::DataRun> decoded;
+        ASSERT_TRUE(titanntfs::RunListEngine::parseRunList(encoded.data(), encoded.size(), decoded),
+                    "parseRunList extreme runs must succeed");
+        ASSERT_EQ(decoded.size(), extremeRuns.size(), "extreme run count must match");
+        for (size_t i = 0; i < extremeRuns.size(); ++i) {
+            ASSERT_EQ(decoded[i].lcnOffset, extremeRuns[i].lcnOffset, "extreme run LCN must match");
+            ASSERT_EQ(decoded[i].clusterCount, extremeRuns[i].clusterCount, "extreme run length must match");
+        }
+
+        // Every strict truncated prefix (including missing 0x00 terminator) MUST be rejected!
+        for (size_t truncLen = 0; truncLen < encoded.size(); ++truncLen) {
+            std::vector<titanntfs::DataRun> tmp;
+            ASSERT_TRUE(!titanntfs::RunListEngine::parseRunList(encoded.data(), truncLen, tmp),
+                        "truncated/unterminated runlist prefix must fail");
+        }
+
+        // Zero-length runs & invalid negative LCN (< -1) must be rejected
+        std::vector<uint8_t> tmpEnc;
+        ASSERT_TRUE(!titanntfs::RunListEngine::encodeRunList({{100, 0}}, tmpEnc),
+                    "encodeRunList must reject zero-length run");
+        ASSERT_TRUE(!titanntfs::RunListEngine::encodeRunList({{-2, 4}}, tmpEnc),
+                    "encodeRunList must reject invalid negative lcnOffset < -1");
+
+        const std::vector<uint8_t> zeroRegular = {0x11, 0x00, 0x05, 0x00};
+        const std::vector<uint8_t> zeroSparse = {0x01, 0x00, 0x00};
+        const std::vector<uint8_t> negLcnUnderflow = {0x11, 0x01, 0xFF, 0x00}; // 0 + (-1) = -1
+        const std::vector<uint8_t> int64MinOffset = {
+            0x81, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00
+        };
+        const std::vector<uint8_t> vcnCountOverflow = {
+            0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // sparse UINT64_MAX
+            0x01, 0x01,                                           // +1 -> overflows uint64_t total VCN
+            0x00
+        };
+        const std::vector<uint8_t> lcnPlusLenOverflow = {
+            0x88,
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, // len = INT64_MAX
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, // lcn = INT64_MAX -> lcn+len overflows? Wait: 2*INT64_MAX < UINT64_MAX
+            0x00
+        };
+        const std::vector<uint8_t> lcnPlusLenTrueOverflow = {
+            0x88,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x90, // len = 0x9000000000000000
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, // lcn = INT64_MAX -> lcn + len > UINT64_MAX
+            0x00
+        };
+        (void)lcnPlusLenOverflow;
+        ASSERT_TRUE(!titanntfs::RunListEngine::parseRunList(zeroRegular.data(), zeroRegular.size(), decoded),
+                    "zero-length regular run must fail");
+        ASSERT_TRUE(!titanntfs::RunListEngine::parseRunList(zeroSparse.data(), zeroSparse.size(), decoded),
+                    "zero-length sparse run must fail");
+        ASSERT_TRUE(!titanntfs::RunListEngine::parseRunList(negLcnUnderflow.data(), negLcnUnderflow.size(), decoded),
+                    "negative LCN underflow must fail");
+        ASSERT_TRUE(!titanntfs::RunListEngine::parseRunList(int64MinOffset.data(), int64MinOffset.size(), decoded),
+                    "INT64_MIN 8-byte offset from LCN 0 must fail without UB");
+        ASSERT_TRUE(!titanntfs::RunListEngine::parseRunList(vcnCountOverflow.data(), vcnCountOverflow.size(), decoded),
+                    "cumulative VCN cluster count overflow must fail");
+        ASSERT_TRUE(!titanntfs::RunListEngine::parseRunList(lcnPlusLenTrueOverflow.data(), lcnPlusLenTrueOverflow.size(), decoded),
+                    "LCN + clusterCount uint64_t overflow must fail");
+
+        // All 256 possible header bytes with short / malformed payloads
+        for (int hdr = 1; hdr <= 255; ++hdr) {
+            std::vector<uint8_t> buf(24, 0xFF);
+            buf[0] = static_cast<uint8_t>(hdr);
+            buf.back() = 0x00;
+            std::vector<titanntfs::DataRun> out;
+            const bool parsed = titanntfs::RunListEngine::parseRunList(buf.data(), buf.size(), out);
+            const uint8_t lSz = static_cast<uint8_t>(hdr & 0x0F);
+            const uint8_t oSz = static_cast<uint8_t>((hdr >> 4) & 0x0F);
+            if (lSz == 0 || lSz > 8 || oSz > 8) {
+                ASSERT_TRUE(!parsed, "invalid nibble header must fail");
+            }
+        }
+
+        // 600 deterministic PRNG fuzz buffers: zero crashes/UB, and any valid decode round-trips cleanly
+        uint64_t rng = 0x9E3779B97F4A7C15ULL;
+        auto nextRand = [&]() noexcept -> uint64_t {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            return rng * 0x2545F4914F6CDD1DULL;
+        };
+        for (int iter = 0; iter < 600; ++iter) {
+            const size_t len = static_cast<size_t>(nextRand() % 65ULL);
+            std::vector<uint8_t> fuzz(len);
+            for (size_t j = 0; j < len; ++j) fuzz[j] = static_cast<uint8_t>(nextRand() & 0xFFU);
+            if (len > 0 && (iter % 3 == 0)) fuzz.back() = 0x00;
+            std::vector<titanntfs::DataRun> out;
+            if (titanntfs::RunListEngine::parseRunList(fuzz.data(), fuzz.size(), out)) {
+                std::vector<uint8_t> reEnc;
+                ASSERT_TRUE(titanntfs::RunListEngine::encodeRunList(out, reEnc),
+                            "valid fuzzed runlist must re-encode");
+                std::vector<titanntfs::DataRun> out2;
+                ASSERT_TRUE(titanntfs::RunListEngine::parseRunList(reEnc.data(), reEnc.size(), out2),
+                            "re-encoded fuzzed runlist must re-parse");
+                ASSERT_EQ(out2.size(), out.size(), "fuzzed runlist roundtrip count must match");
+                for (size_t k = 0; k < out.size(); ++k) {
+                    ASSERT_EQ(out2[k].lcnOffset, out[k].lcnOffset, "fuzzed roundtrip LCN must match");
+                    ASSERT_EQ(out2[k].clusterCount, out[k].clusterCount, "fuzzed roundtrip length must match");
+                }
+            }
+        }
+    }
+
+    // Part B: Real on-disk fragmented multi-extent $DATA creation, overwrite grow/shrink, and zero-leak $Bitmap
+    {
+        auto dev = std::make_shared<titanntfs::MemoryBlockDevice>("FragDisk", 32768, 512); // 16 MiB
+        uint64_t baseClusters = 0;
+        uint64_t baseMftRecs = 0;
+        uint64_t mftStartByte = 0;
+
+        auto makePattern = [](size_t n, uint8_t seed) {
+            std::vector<uint8_t> v(n);
+            for (size_t i = 0; i < n; ++i) {
+                v[i] = static_cast<uint8_t>(((i * 97u) + (static_cast<size_t>(seed) * 29u) + (i >> 7)) & 0xFFu);
+            }
+            return v;
+        };
+
+        auto inspectDiskDataRuns = [&](uint64_t recNum, bool& outNonResident, std::vector<titanntfs::DataRun>& outRuns) {
+            outNonResident = false;
+            outRuns.clear();
+            const auto& raw = dev->getRawStorage();
+            const size_t recOff = static_cast<size_t>(mftStartByte + recNum * titanntfs::MFT_RECORD_SIZE);
+            std::vector<uint8_t> buf(raw.begin() + static_cast<ptrdiff_t>(recOff),
+                                     raw.begin() + static_cast<ptrdiff_t>(recOff + titanntfs::MFT_RECORD_SIZE));
+            ASSERT_TRUE(titanntfs::UsaEngine::verifyFixups(buf.data(), buf.size(), 512),
+                        "MFT record USA fixup must verify on raw disk");
+            titanntfs::MftRecordHeader hdr{};
+            std::memcpy(&hdr, buf.data(), sizeof(hdr));
+            size_t off = hdr.firstAttributeOffset;
+            while (off + sizeof(titanntfs::AttributeHeader) <= buf.size()) {
+                titanntfs::AttributeHeader ah{};
+                std::memcpy(&ah, buf.data() + off, sizeof(ah));
+                if (ah.type == titanntfs::ATTR_END_MARKER || ah.length < sizeof(titanntfs::AttributeHeader)) break;
+                if (ah.type == titanntfs::ATTR_DATA && ah.nameLength == 0) {
+                    outNonResident = (ah.nonResident != 0);
+                    if (outNonResident) {
+                        titanntfs::NonResidentAttributeHeader nr{};
+                        std::memcpy(&nr, buf.data() + off, sizeof(nr));
+                        ASSERT_TRUE(titanntfs::RunListEngine::parseRunList(
+                                        buf.data() + off + nr.runListOffset,
+                                        ah.length - nr.runListOffset, outRuns),
+                                    "on-disk $DATA runlist must parse cleanly");
+                    }
+                    return;
+                }
+                off += ah.length;
+            }
+            ASSERT_TRUE(false, "$DATA attribute must exist in MFT record");
+        };
+
+        const auto filler8k = makePattern(8192, 0x10);
+        const auto frag64k = makePattern(65536, 0x41);
+        const auto grow96k = makePattern(98304, 0x62);
+        const auto shrink20k = makePattern(20480, 0x73);
+        const auto resident300 = makePattern(300, 0x84);
+        const auto regrow48k = makePattern(49152, 0x95);
+
+        uint64_t multiRecNum = 0;
+        {
+            titanntfs::NtfsFileSystem fs;
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.format(*dev, 4096, L"FRAG_NTFS")), "format 16 MiB volume");
+            mftStartByte = fs.getMftStartLcn() * fs.getClusterSize();
+            baseClusters = fs.getAllocatedClusterCount();
+            baseMftRecs = fs.getAllocatedMftRecordCount();
+
+            // Allocate a large barrier file at the tail so Pass 1 contiguous allocation CANNOT find 16 clusters!
+            // Fill free space with alternating 2-cluster files, then delete the odd ones to force multi-run allocation!
+            size_t written = 0;
+            // Occupy tail space so Pass 1 contiguous fit fails and Pass 2 multi-extent allocation is exercised!
+            const uint64_t totalFreeAfterFmt = (32768u / 8u) - baseClusters;
+            // Create 20 x 2-cluster files (40 clusters) + 1 large cap file leaving only 2 free clusters at tail
+            for (int i = 0; i < 20; ++i) {
+                std::wstring p = L"\\hole_" + std::to_wstring(i) + L".bin";
+                ASSERT_TRUE(titanntfs::IsSuccess(fs.writeFile(p, L"", 0, filler8k, written)), "write hole filler");
+            }
+            const uint64_t curUsed = fs.getAllocatedClusterCount();
+            const uint64_t totalClus = 32768u / 8u;
+            // Leave only 4 free clusters outside the punched holes so a 16-cluster file MUST span >= 7 disconnected runs!
+            const uint64_t capClusters = (totalClus > curUsed + 6u) ? (totalClus - curUsed - 6u) : 0u;
+            if (capClusters > 0) {
+                std::vector<uint8_t> capBuf(static_cast<size_t>(capClusters * 4096u), 0x33);
+                ASSERT_TRUE(titanntfs::IsSuccess(fs.writeFile(L"\\cap.bin", L"", 0, capBuf, written)), "write cap file");
+            }
+            (void)totalFreeAfterFmt;
+
+            // Punch 10 disconnected 2-cluster holes (20 clusters total across 10 non-contiguous islands!)
+            for (int i = 1; i < 20; i += 2) {
+                std::wstring p = L"\\hole_" + std::to_wstring(i) + L".bin";
+                ASSERT_TRUE(titanntfs::IsSuccess(fs.deleteFile(p)), "punch 2-cluster hole");
+            }
+
+            // Write 64 KiB (16 clusters) -> MUST allocate across >= 7 non-contiguous runs!
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.writeFile(L"\\multi_extent.bin", L"", 0, frag64k, written)),
+                        "write fragmented 64 KiB file");
+            titanntfs::NtfsFileRecord mrec{};
+            ASSERT_TRUE(fs.getFileRecord(L"\\multi_extent.bin", mrec), "get multi_extent record");
+            multiRecNum = mrec.recordNumber;
+
+            bool isNr = false;
+            std::vector<titanntfs::DataRun> diskRuns;
+            inspectDiskDataRuns(multiRecNum, isNr, diskRuns);
+            uint64_t sumClus = 0;
+            for (const auto& r : diskRuns) sumClus += r.clusterCount;
+            ASSERT_TRUE(isNr && diskRuns.size() >= 6 && sumClus == 16u,
+                        "on-disk $DATA must be fragmented across >= 6 non-contiguous extents totaling 16 clusters");
+
+            // Release cap file so we can grow/shrink freely, then verify grow -> shrink -> resident -> 0 -> regrow
+            if (capClusters > 0) {
+                ASSERT_TRUE(titanntfs::IsSuccess(fs.deleteFile(L"\\cap.bin")), "delete cap.bin");
+            }
+            fs.unmount();
+        }
+
+        // Cold remount & verify fragmented 64 KiB readback, then grow to 96 KiB -> shrink to 20 KiB -> resident 300B -> 0 -> 48 KiB
+        {
+            titanntfs::NtfsFileSystem fs;
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.mount(dev)), "cold mount fragmented volume");
+            std::vector<uint8_t> rb(frag64k.size(), 0);
+            size_t r = 0;
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.readFile(L"\\multi_extent.bin", L"", 0, rb, r)) && rb == frag64k,
+                        "fragmented 64 KiB multi-extent file must match bit-for-bit after cold remount");
+
+            // Overwrite grow to 96 KiB (24 clusters)
+            size_t w = 0;
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.writeFile(L"\\multi_extent.bin", L"", 0, grow96k, w)),
+                        "grow multi_extent.bin to 96 KiB");
+            const uint64_t clusAt96k = fs.getAllocatedClusterCount();
+
+            // Shrink to 20 KiB (5 clusters) + overwrite
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.setFileSize(L"\\multi_extent.bin", shrink20k.size())),
+                        "shrink multi_extent.bin to 20 KiB");
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.writeFile(L"\\multi_extent.bin", L"", 0, shrink20k, w)),
+                        "overwrite shrunk 20 KiB file");
+            ASSERT_EQ(fs.getAllocatedClusterCount(), clusAt96k - 19u,
+                      "shrinking 96 KiB (24 clus) -> 20 KiB (5 clus) must reclaim exactly 19 clusters");
+
+            // Shrink to resident 300 bytes -> MUST transition to resident $DATA and reclaim all 5 data clusters!
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.setFileSize(L"\\multi_extent.bin", resident300.size())),
+                        "shrink to resident 300 bytes");
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.writeFile(L"\\multi_extent.bin", L"", 0, resident300, w)),
+                        "write resident 300 bytes");
+            bool isNr = true;
+            std::vector<titanntfs::DataRun> diskRuns;
+            inspectDiskDataRuns(multiRecNum, isNr, diskRuns);
+            ASSERT_TRUE(!isNr, "300-byte shrunk file must transition to resident $DATA on disk");
+            ASSERT_EQ(fs.getAllocatedClusterCount(), clusAt96k - 24u,
+                      "transitioning non-resident -> resident must reclaim all 5 remaining data clusters");
+
+            // Truncate to 0, then grow back to 48 KiB non-resident
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.setFileSize(L"\\multi_extent.bin", 0)), "truncate to 0");
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.writeFile(L"\\multi_extent.bin", L"", 0, regrow48k, w)),
+                        "regrow from 0 to 48 KiB");
+            fs.unmount();
+        }
+
+        // Cold remount, verify 48 KiB content, delete all files, and assert 0 cluster leaks & 0 MFT leaks!
+        {
+            titanntfs::NtfsFileSystem fs;
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.mount(dev)), "cold mount after grow/shrink cycles");
+            std::vector<uint8_t> rb(regrow48k.size(), 0);
+            size_t r = 0;
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.readFile(L"\\multi_extent.bin", L"", 0, rb, r)) && rb == regrow48k,
+                        "regrown 48 KiB file must match bit-for-bit after cold remount");
+
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.deleteFile(L"\\multi_extent.bin")), "delete multi_extent.bin");
+            for (int i = 0; i < 20; i += 2) {
+                std::wstring p = L"\\hole_" + std::to_wstring(i) + L".bin";
+                ASSERT_TRUE(titanntfs::IsSuccess(fs.deleteFile(p)), "delete remaining even hole filler");
+            }
+
+            ASSERT_EQ(fs.getAllocatedClusterCount(), baseClusters,
+                      "ZERO $Bitmap cluster leaks after fragmented grow/shrink/delete");
+            ASSERT_EQ(fs.getAllocatedMftRecordCount(), baseMftRecs,
+                      "ZERO $MFT::$BITMAP record leaks after fragmented grow/shrink/delete");
+            fs.unmount();
+        }
+
+        // Final cold remount verification of on-disk bitmaps
+        {
+            titanntfs::NtfsFileSystem fs;
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.mount(dev)), "final cold mount after full cleanup");
+            ASSERT_EQ(fs.getAllocatedClusterCount(), baseClusters, "on-disk $Bitmap zero-leak persisted across remount");
+            ASSERT_EQ(fs.getAllocatedMftRecordCount(), baseMftRecs, "on-disk $MFT::$BITMAP zero-leak persisted across remount");
+        }
+    }
+
+    std::cout << "    [PASS] Fragmented multi-extent $DATA runlists, grow/shrink, sparse & fuzzing verified\n";
+}
+
+void Test_Wave9_I30_BTree_Split_Merge_Reclaim_Stress() {
+    std::cout << "[*] Running Test_Wave9_I30_BTree_Split_Merge_Reclaim_Stress...\n";
+
+    auto dev = std::make_shared<titanntfs::MemoryBlockDevice>("BTreeDisk", 65536, 512); // 32 MiB
+    uint64_t baseClusters = 0;
+    uint64_t baseMftRecs = 0;
+    uint64_t mftStartByte = 0;
+    uint32_t clusterSize = 4096;
+
+    auto lessIgnoreCase = [](std::wstring_view a, std::wstring_view b) -> bool {
+        const size_t n = (std::min)(a.size(), b.size());
+        for (size_t i = 0; i < n; ++i) {
+            const wint_t ca = std::towupper(static_cast<wint_t>(a[i]));
+            const wint_t cb = std::towupper(static_cast<wint_t>(b[i]));
+            if (ca != cb) return ca < cb;
+        }
+        return a.size() < b.size();
+    };
+
+    // True on-disk NTFS $I30 B-tree structural verifier:
+    // Walks from $INDEX_ROOT -> internal INDX nodes -> leaf INDX blocks, verifies USA fixups,
+    // strict COLLATION_FILENAME ascending order, 0 orphaned INDX blocks, and exact child set!
+    auto verifyOnDiskI30BTree = [&](uint64_t dirRecNum,
+                                    size_t expectedEntryCount,
+                                    bool expectNonResident,
+                                    bool expectHeightAtLeast2) {
+        const auto& raw = dev->getRawStorage();
+        const size_t recOff = static_cast<size_t>(mftStartByte + dirRecNum * titanntfs::MFT_RECORD_SIZE);
+        std::vector<uint8_t> mftBuf(raw.begin() + static_cast<ptrdiff_t>(recOff),
+                                    raw.begin() + static_cast<ptrdiff_t>(recOff + titanntfs::MFT_RECORD_SIZE));
+        ASSERT_TRUE(titanntfs::UsaEngine::verifyFixups(mftBuf.data(), mftBuf.size(), 512),
+                    "dir MFT record USA fixup must verify");
+
+        titanntfs::MftRecordHeader hdr{};
+        std::memcpy(&hdr, mftBuf.data(), sizeof(hdr));
+        std::vector<uint8_t> irPayload;
+        std::vector<titanntfs::DataRun> iaRuns;
+        uint64_t iaDataSize = 0;
+        std::vector<uint8_t> idxBm;
+        bool hasIr = false, hasIa = false, hasBm = false;
+
+        size_t off = hdr.firstAttributeOffset;
+        while (off + sizeof(titanntfs::AttributeHeader) <= mftBuf.size()) {
+            titanntfs::AttributeHeader ah{};
+            std::memcpy(&ah, mftBuf.data() + off, sizeof(ah));
+            if (ah.type == titanntfs::ATTR_END_MARKER || ah.length < sizeof(titanntfs::AttributeHeader)) break;
+            if (ah.type == titanntfs::ATTR_INDEX_ROOT && ah.nonResident == 0) {
+                titanntfs::ResidentAttributeHeader res{};
+                std::memcpy(&res, mftBuf.data() + off, sizeof(res));
+                irPayload.assign(mftBuf.data() + off + res.valueOffset,
+                                 mftBuf.data() + off + res.valueOffset + res.valueLength);
+                hasIr = true;
+            } else if (ah.type == titanntfs::ATTR_INDEX_ALLOCATION && ah.nonResident != 0) {
+                titanntfs::NonResidentAttributeHeader nr{};
+                std::memcpy(&nr, mftBuf.data() + off, sizeof(nr));
+                ASSERT_TRUE(titanntfs::RunListEngine::parseRunList(
+                                mftBuf.data() + off + nr.runListOffset,
+                                ah.length - nr.runListOffset, iaRuns),
+                            "$INDEX_ALLOCATION runlist must parse");
+                iaDataSize = nr.dataSize;
+                hasIa = true;
+            } else if (ah.type == titanntfs::ATTR_BITMAP && ah.nonResident == 0) {
+                titanntfs::ResidentAttributeHeader res{};
+                std::memcpy(&res, mftBuf.data() + off, sizeof(res));
+                idxBm.assign(mftBuf.data() + off + res.valueOffset,
+                             mftBuf.data() + off + res.valueOffset + res.valueLength);
+                hasBm = true;
+            }
+            off += ah.length;
+        }
+
+        ASSERT_TRUE(hasIr, "directory must have $INDEX_ROOT");
+        ASSERT_EQ(hasIa, expectNonResident, "$INDEX_ALLOCATION presence must match expectation");
+        if (expectNonResident) {
+            ASSERT_TRUE(hasBm, "large directory must have $I30::$BITMAP");
+        }
+
+        // Read all INDX blocks from $INDEX_ALLOCATION
+        std::vector<std::vector<uint8_t>> indxBlocks;
+        if (hasIa) {
+            std::vector<uint8_t> iaBytes(static_cast<size_t>(iaDataSize), 0);
+            size_t copied = 0;
+            for (const auto& run : iaRuns) {
+                ASSERT_TRUE(run.lcnOffset >= 0, "$INDEX_ALLOCATION runs must be non-sparse");
+                const size_t bytes = static_cast<size_t>(run.clusterCount * clusterSize);
+                const size_t take = (std::min)(bytes, iaBytes.size() - copied);
+                std::memcpy(iaBytes.data() + copied,
+                            raw.data() + static_cast<size_t>(static_cast<uint64_t>(run.lcnOffset) * clusterSize),
+                            take);
+                copied += take;
+            }
+            ASSERT_EQ(iaBytes.size() % 4096u, 0u, "$INDEX_ALLOCATION must be 4096B-aligned");
+            for (size_t b = 0; b < iaBytes.size(); b += 4096u) {
+                std::vector<uint8_t> blk(iaBytes.begin() + static_cast<ptrdiff_t>(b),
+                                         iaBytes.begin() + static_cast<ptrdiff_t>(b + 4096u));
+                ASSERT_TRUE(titanntfs::UsaEngine::verifyBlockFixups(
+                                blk.data(), 4096u, titanntfs::NTFS_INDX_SIGNATURE,
+                                sizeof(titanntfs::IndxBlockHeader), 512),
+                            "every INDX block must pass 8-sector USA fixup verification");
+                indxBlocks.push_back(std::move(blk));
+            }
+        }
+
+        std::vector<std::wstring> inOrderNames;
+        std::unordered_set<uint64_t> visitedVcns;
+        int maxDepth = 0;
+        size_t internalNodeCount = 0;
+
+        auto walkIndexNode = [&](auto&& self, const uint8_t* ihBase, size_t ihMax, int depth) -> void {
+            if (depth > maxDepth) maxDepth = depth;
+            ASSERT_TRUE(depth <= 8, "B-tree depth must remain bounded (no cycle)");
+            titanntfs::IndexHeader ih{};
+            std::memcpy(&ih, ihBase, sizeof(ih));
+            ASSERT_TRUE(ih.entriesOffset <= ih.totalEntriesSize && ih.totalEntriesSize <= ihMax,
+                        "IndexHeader bounds must be valid");
+            size_t pos = ih.entriesOffset;
+            while (pos + sizeof(titanntfs::IndexEntryHeader) <= ih.totalEntriesSize) {
+                titanntfs::IndexEntryHeader ie{};
+                std::memcpy(&ie, ihBase + pos, sizeof(ie));
+                ASSERT_TRUE(ie.entryLength >= sizeof(titanntfs::IndexEntryHeader) &&
+                                pos + ie.entryLength <= ih.totalEntriesSize,
+                            "IndexEntryHeader length must be valid");
+                if ((ie.flags & titanntfs::NTFS_INDEX_ENTRY_NODE) != 0) {
+                    ASSERT_TRUE(ie.entryLength >= sizeof(titanntfs::IndexEntryHeader) + sizeof(uint64_t),
+                                "NODE entry must include trailing 8-byte child VCN");
+                    uint64_t childVcn = 0;
+                    std::memcpy(&childVcn, ihBase + pos + ie.entryLength - sizeof(uint64_t), sizeof(childVcn));
+                    ASSERT_TRUE(childVcn < indxBlocks.size(), "child VCN must be within $INDEX_ALLOCATION");
+                    ASSERT_TRUE(visitedVcns.insert(childVcn).second, "each INDX block must be visited exactly once");
+                    const auto& childBlk = indxBlocks[static_cast<size_t>(childVcn)];
+                    titanntfs::IndxBlockHeader cibh{};
+                    std::memcpy(&cibh, childBlk.data(), sizeof(cibh));
+                    ASSERT_EQ(cibh.indexBlockVcn, childVcn, "INDX block header VCN must match its slot");
+                    if ((cibh.indexHeader.flags & 0x01u) != 0) {
+                        internalNodeCount++;
+                    }
+                    self(self, childBlk.data() + offsetof(titanntfs::IndxBlockHeader, indexHeader),
+                         4096u - offsetof(titanntfs::IndxBlockHeader, indexHeader), depth + 1);
+                }
+                if ((ie.flags & titanntfs::NTFS_INDEX_ENTRY_END) != 0) {
+                    break;
+                }
+                ASSERT_TRUE(ie.keyLength >= sizeof(titanntfs::FileNameAttrHeader), "entry must carry $FILE_NAME key");
+                titanntfs::FileNameAttrHeader fn{};
+                std::memcpy(&fn, ihBase + pos + sizeof(titanntfs::IndexEntryHeader), sizeof(fn));
+                std::wstring nm;
+                nm.reserve(fn.nameLength);
+                const uint8_t* nmPtr = ihBase + pos + sizeof(titanntfs::IndexEntryHeader) + sizeof(fn);
+                for (size_t u = 0; u < fn.nameLength; ++u) {
+                    nm.push_back(static_cast<wchar_t>(
+                        static_cast<uint16_t>(nmPtr[u * 2u]) | (static_cast<uint16_t>(nmPtr[u * 2u + 1u]) << 8u)));
+                }
+                if (!inOrderNames.empty()) {
+                    ASSERT_TRUE(lessIgnoreCase(inOrderNames.back(), nm),
+                                "B-tree in-order traversal must be strictly sorted by COLLATION_FILENAME");
+                }
+                inOrderNames.push_back(std::move(nm));
+                pos += ie.entryLength;
+            }
+        };
+
+        walkIndexNode(walkIndexNode,
+                      irPayload.data() + offsetof(titanntfs::IndexRootAttr, indexHeader),
+                      irPayload.size() - offsetof(titanntfs::IndexRootAttr, indexHeader),
+                      0);
+
+        ASSERT_EQ(inOrderNames.size(), expectedEntryCount,
+                  "in-order B-tree walk must visit exact expected number of directory entries");
+        if (hasIa) {
+            size_t bmBits = 0;
+            for (size_t b = 0; b < idxBm.size() * 8u; ++b) {
+                if ((idxBm[b >> 3u] & static_cast<uint8_t>(1u << (b & 7u))) != 0) bmBits++;
+            }
+            ASSERT_EQ(bmBits, indxBlocks.size(), "$I30::$BITMAP popcount must match INDX block count");
+            ASSERT_EQ(visitedVcns.size(), indxBlocks.size(),
+                      "ZERO orphaned INDX blocks: every block in $INDEX_ALLOCATION must be reachable from $INDEX_ROOT");
+            if (expectHeightAtLeast2) {
+                ASSERT_TRUE(maxDepth >= 2 && internalNodeCount >= 1,
+                            "160+ file directory must build balanced height>=2 B-tree with internal INDX node(s)");
+            }
+        }
+    };
+
+    uint64_t stressDirRecNum = 0;
+
+    // Phase 1: Create 160 files in \StressTree + 4 nested dirs x 10 files (204 objects total) -> height >= 2 B-tree!
+    {
+        titanntfs::NtfsFileSystem fs;
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.format(*dev, 4096, L"BTREE_STRESS")), "format 32 MiB volume");
+        mftStartByte = fs.getMftStartLcn() * fs.getClusterSize();
+        clusterSize = fs.getClusterSize();
+        baseClusters = fs.getAllocatedClusterCount();
+        baseMftRecs = fs.getAllocatedMftRecordCount();
+
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.createDirectory(L"\\StressTree")), "create \\StressTree");
+        titanntfs::NtfsFileRecord dirRec{};
+        ASSERT_TRUE(fs.getFileRecord(L"\\StressTree", dirRec), "get \\StressTree MFT record");
+        stressDirRecNum = dirRec.recordNumber;
+
+        for (int i = 0; i < 160; ++i) {
+            wchar_t nameBuf[64];
+            std::swprintf(nameBuf, 64, L"\\StressTree\\entry_%03d_payload.dat", i);
+            std::vector<uint8_t> content;
+            if (i % 4 == 0) {
+                // Non-resident 8 KiB file (2 clusters)
+                content.resize(8192);
+                for (size_t k = 0; k < content.size(); ++k) {
+                    content[k] = static_cast<uint8_t>((k + static_cast<size_t>(i) * 19u) & 0xFFu);
+                }
+            } else {
+                // Resident file
+                std::string s = "btree-item-" + std::to_string(i) + "-v1";
+                content.assign(s.begin(), s.end());
+            }
+            size_t w = 0;
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.writeFile(nameBuf, L"", 0, content, w)), "create StressTree file");
+        }
+
+        for (int d = 0; d < 4; ++d) {
+            std::wstring subDir = L"\\StressTree\\SubDir_" + std::to_wstring(d);
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.createDirectory(subDir)), "create nested subdir");
+            for (int f = 0; f < 10; ++f) {
+                std::wstring fp = subDir + L"\\nested_" + std::to_wstring(f) + L".txt";
+                std::string body = "nested-" + std::to_string(d) + "-" + std::to_string(f);
+                size_t w = 0;
+                ASSERT_TRUE(titanntfs::IsSuccess(fs.writeFile(
+                                fp, L"", 0, {reinterpret_cast<const uint8_t*>(body.data()), body.size()}, w)),
+                            "create nested file");
+            }
+        }
+
+        // Exact MFT allocation check: 16 system + 1 StressTree + 160 files + 4 subdirs + 40 nested files = 221
+        ASSERT_EQ(fs.getAllocatedMftRecordCount(), baseMftRecs + 205u,
+                  "Phase 1: $MFT::$BITMAP must account for exact 205 newly created records");
+        fs.unmount();
+    }
+
+    // Cold remount after Phase 1: verify height-2 B-tree & exact file contents, then Phase 2 (delete half!)
+    {
+        titanntfs::NtfsFileSystem fs;
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.mount(dev)), "cold mount after Phase 1");
+        ASSERT_EQ(fs.getAllocatedMftRecordCount(), baseMftRecs + 205u,
+                  "cold mount Phase 1: on-disk $MFT::$BITMAP count must be exact");
+        verifyOnDiskI30BTree(stressDirRecNum, 164u, true, true);
+
+        // Spot-check and full content verify of all 160 files
+        for (int i = 0; i < 160; ++i) {
+            wchar_t nameBuf[64];
+            std::swprintf(nameBuf, 64, L"\\StressTree\\entry_%03d_payload.dat", i);
+            size_t r = 0;
+            if (i % 4 == 0) {
+                std::vector<uint8_t> rb(8192, 0);
+                ASSERT_TRUE(titanntfs::IsSuccess(fs.readFile(nameBuf, L"", 0, rb, r)) && r == 8192u,
+                            "read non-resident StressTree file");
+                ASSERT_EQ(rb[0], static_cast<uint8_t>((static_cast<size_t>(i) * 19u) & 0xFFu), "non-resident byte 0");
+                ASSERT_EQ(rb[8191], static_cast<uint8_t>((8191u + static_cast<size_t>(i) * 19u) & 0xFFu), "non-resident byte 8191");
+            } else {
+                std::string exp = "btree-item-" + std::to_string(i) + "-v1";
+                std::vector<uint8_t> rb(exp.size(), 0);
+                ASSERT_TRUE(titanntfs::IsSuccess(fs.readFile(nameBuf, L"", 0, rb, r)) &&
+                                std::string(rb.begin(), rb.end()) == exp,
+                            "read resident StressTree file");
+            }
+        }
+
+        // Phase 2: Delete HALF of the files (80 even files) + 2 nested subdirs (22 records) = 102 records freed!
+        for (int i = 0; i < 160; i += 2) {
+            wchar_t nameBuf[64];
+            std::swprintf(nameBuf, 64, L"\\StressTree\\entry_%03d_payload.dat", i);
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.deleteFile(nameBuf)), "delete even StressTree file");
+        }
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.removeDirectoryRecursive(L"\\StressTree\\SubDir_0")), "rmdir SubDir_0");
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.removeDirectoryRecursive(L"\\StressTree\\SubDir_2")), "rmdir SubDir_2");
+
+        // 205 - 102 = 103 active user records remaining!
+        ASSERT_EQ(fs.getAllocatedMftRecordCount(), baseMftRecs + 103u,
+                  "Phase 2: deleting 102 records must decrement $MFT::$BITMAP by exactly 102 (0 leaks)");
+        fs.unmount();
+    }
+
+    // Cold remount after Phase 2: verify shrunk B-tree + Phase 3 (recreate 80 new files reusing freed MFT slots!)
+    {
+        titanntfs::NtfsFileSystem fs;
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.mount(dev)), "cold mount after Phase 2 delete-half");
+        ASSERT_EQ(fs.getAllocatedMftRecordCount(), baseMftRecs + 103u,
+                  "cold mount Phase 2: on-disk $MFT::$BITMAP must reflect exact 102 freed slots");
+        verifyOnDiskI30BTree(stressDirRecNum, 82u, true, false);
+
+        const uint64_t mftCapBeforeRecreate = fs.getMftRecordCount();
+        for (int i = 0; i < 80; ++i) {
+            wchar_t nameBuf[64];
+            std::swprintf(nameBuf, 64, L"\\StressTree\\reborn_%03d_data.bin", i);
+            std::vector<uint8_t> payload((i % 2 == 0) ? 4096u : 128u, static_cast<uint8_t>(0x30u + (i & 0x3Fu)));
+            size_t w = 0;
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.writeFile(nameBuf, L"", 0, payload, w)), "create reborn file");
+        }
+        // Must have reused freed MFT slots instead of leaking/growing $MFT!
+        ASSERT_EQ(fs.getMftRecordCount(), mftCapBeforeRecreate,
+                  "Phase 3: recreating 80 files must reuse freed MFT slots without growing $MFT");
+        ASSERT_EQ(fs.getAllocatedMftRecordCount(), baseMftRecs + 183u,
+                  "Phase 3: $MFT::$BITMAP must equal base + 183");
+        fs.unmount();
+    }
+
+    // Cold remount after Phase 3: verify height-2 B-tree + all surviving & reborn files, then Phase 4 collapse & reclaim!
+    {
+        titanntfs::NtfsFileSystem fs;
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.mount(dev)), "cold mount after Phase 3 recreate");
+        verifyOnDiskI30BTree(stressDirRecNum, 162u, true, true);
+
+        // Verify surviving odd files & reborn files
+        for (int i = 1; i < 160; i += 2) {
+            wchar_t nameBuf[64];
+            std::swprintf(nameBuf, 64, L"\\StressTree\\entry_%03d_payload.dat", i);
+            std::string exp = "btree-item-" + std::to_string(i) + "-v1";
+            std::vector<uint8_t> rb(exp.size(), 0);
+            size_t r = 0;
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.readFile(nameBuf, L"", 0, rb, r)) &&
+                            std::string(rb.begin(), rb.end()) == exp,
+                        "surviving odd file content intact");
+        }
+        for (int i = 0; i < 80; ++i) {
+            wchar_t nameBuf[64];
+            std::swprintf(nameBuf, 64, L"\\StressTree\\reborn_%03d_data.bin", i);
+            const size_t expLen = (i % 2 == 0) ? 4096u : 128u;
+            const uint8_t expByte = static_cast<uint8_t>(0x30u + (i & 0x3Fu));
+            std::vector<uint8_t> rb(expLen, 0);
+            size_t r = 0;
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.readFile(nameBuf, L"", 0, rb, r)) && r == expLen &&
+                            rb.front() == expByte && rb.back() == expByte,
+                        "reborn file content intact after cold remount");
+        }
+
+        // Delete down to 2 entries so \StressTree collapses from multi-level B-tree back to RESIDENT $INDEX_ROOT!
+        for (int i = 1; i < 160; i += 2) {
+            wchar_t nameBuf[64];
+            std::swprintf(nameBuf, 64, L"\\StressTree\\entry_%03d_payload.dat", i);
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.deleteFile(nameBuf)), "delete odd file");
+        }
+        for (int i = 0; i < 80; ++i) {
+            wchar_t nameBuf[64];
+            std::swprintf(nameBuf, 64, L"\\StressTree\\reborn_%03d_data.bin", i);
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.deleteFile(nameBuf)), "delete reborn file");
+        }
+        // Only SubDir_1 and SubDir_3 remain -> MUST collapse back to resident $INDEX_ROOT (no $INDEX_ALLOCATION)!
+        verifyOnDiskI30BTree(stressDirRecNum, 2u, false, false);
+
+        // Remove \StressTree recursively and verify ZERO cluster & MFT record leaks!
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.removeDirectoryRecursive(L"\\StressTree")), "removeDirectoryRecursive \\StressTree");
+        ASSERT_EQ(fs.getAllocatedClusterCount(), baseClusters,
+                  "Phase 4: ZERO $Bitmap cluster leaks after full B-tree lifecycle");
+        ASSERT_EQ(fs.getAllocatedMftRecordCount(), baseMftRecs,
+                  "Phase 4: ZERO $MFT::$BITMAP record leaks after full B-tree lifecycle");
+        fs.unmount();
+    }
+
+    // Final cold remount check
+    {
+        titanntfs::NtfsFileSystem fs;
+        ASSERT_TRUE(titanntfs::IsSuccess(fs.mount(dev)), "final cold mount after B-tree reclaim");
+        ASSERT_EQ(fs.getAllocatedClusterCount(), baseClusters, "persisted $Bitmap matches exact baseline (0 leaks)");
+        ASSERT_EQ(fs.getAllocatedMftRecordCount(), baseMftRecs, "persisted $MFT::$BITMAP matches exact baseline (0 leaks)");
+        std::vector<uint64_t> corrupted;
+        fs.scrubMftRecords(corrupted, false);
+        ASSERT_TRUE(corrupted.empty(), "scrubMftRecords reports 0 errors after B-tree stress");
+    }
+
+    std::cout << "    [PASS] $I30 multi-level B-tree split/merge/collapse/reclaim & zero-leak accounting verified\n";
+}
+
+void Test_Wave9_Usa_BAAD_And_MftMirr_SelfHeal_Stress() {
+    std::cout << "[*] Running Test_Wave9_Usa_BAAD_And_MftMirr_SelfHeal_Stress...\n";
+
+    // Part A: Exhaustive UsaEngine "BAAD", per-sector mismatched USN (MFT & 8-sector INDX), and fuzzing
+    {
+        // 1. 4096-byte INDX block: verify mismatch in EVERY individual sector 0..7 fails WITHOUT mutating earlier sectors!
+        for (size_t badSec = 0; badSec < 8; ++badSec) {
+            std::vector<uint8_t> indx(4096, 0x22);
+            titanntfs::IndxBlockHeader ibh{};
+            ibh.magic = titanntfs::NTFS_INDX_SIGNATURE;
+            ibh.usaOffset = sizeof(titanntfs::IndxBlockHeader);
+            ibh.usaCount = 9;
+            std::memcpy(indx.data(), &ibh, sizeof(ibh));
+            for (size_t s = 0; s < 8; ++s) {
+                const uint16_t origWord = static_cast<uint16_t>(0x1000u + s * 0x111u);
+                std::memcpy(indx.data() + ((s + 1u) * 512u) - 2u, &origWord, sizeof(origWord));
+            }
+            ASSERT_TRUE(titanntfs::UsaEngine::generateBlockFixups(indx.data(), 4096, sizeof(ibh), 0x4242, 512),
+                        "generateBlockFixups on 8-sector INDX must succeed");
+
+            const std::vector<uint8_t> sealedCopy = indx;
+            // Corrupt sector `badSec` end word
+            const size_t badOff = ((badSec + 1u) * 512u) - 2u;
+            indx[badOff] ^= 0xFFu;
+            ASSERT_TRUE(!titanntfs::UsaEngine::verifyBlockFixups(
+                            indx.data(), 4096, titanntfs::NTFS_INDX_SIGNATURE, sizeof(ibh), 512),
+                        "verifyBlockFixups must reject torn sector in 4096B INDX block");
+            // Two-pass invariant: NO other sector end word may have been restored/mutated!
+            for (size_t s = 0; s < 8; ++s) {
+                if (s == badSec) continue;
+                uint16_t w = 0;
+                std::memcpy(&w, indx.data() + ((s + 1u) * 512u) - 2u, sizeof(w));
+                ASSERT_EQ(w, static_cast<uint16_t>(0x4242), "untorn INDX sectors must remain unmodified on failure");
+            }
+            // Corrupt magic to "BAAD" on intact copy -> MUST reject!
+            std::vector<uint8_t> baadIndx = sealedCopy;
+            const uint32_t baadMagic = titanntfs::NTFS_BAAD_SIGNATURE;
+            std::memcpy(baadIndx.data(), &baadMagic, sizeof(baadMagic));
+            ASSERT_TRUE(!titanntfs::UsaEngine::verifyBlockFixups(
+                            baadIndx.data(), 4096, titanntfs::NTFS_INDX_SIGNATURE, sizeof(ibh), 512),
+                        "verifyBlockFixups must reject BAAD magic in INDX block");
+        }
+
+        // 2. Deterministic PRNG fuzzing of UsaEngine (200 mutated 1024B MFT & 4096B INDX buffers)
+        uint64_t rng = 0x517CC1B727220A95ULL;
+        auto nextRand = [&]() noexcept -> uint64_t {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            return rng * 0x2545F4914F6CDD1DULL;
+        };
+        for (int i = 0; i < 200; ++i) {
+            std::vector<uint8_t> buf(1024);
+            for (size_t k = 0; k < buf.size(); ++k) buf[k] = static_cast<uint8_t>(nextRand() & 0xFFU);
+            if (i % 3 == 0) {
+                const uint32_t m = (i % 2 == 0) ? titanntfs::NTFS_FILE_SIGNATURE : titanntfs::NTFS_BAAD_SIGNATURE;
+                std::memcpy(buf.data(), &m, sizeof(m));
+            }
+            (void)titanntfs::UsaEngine::verifyFixups(buf.data(), buf.size(), 512);
+        }
+    }
+
+    // Part B: Simultaneous primary MFT records 0, 1, 2, AND 3 corruption + bit-exact $MFTMirr self-heal!
+    {
+        auto dev = std::make_shared<titanntfs::MemoryBlockDevice>("MftMirrHealDisk", 32768, 512); // 16 MiB
+        uint64_t mftStartByte = 0;
+        uint64_t mirrStartByte = 0;
+        const std::vector<uint8_t> userPayload(24576, 0x7E);
+
+        {
+            titanntfs::NtfsFileSystem fs;
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.format(*dev, 4096, L"MIRROR_HEAL_9")), "format MftMirrHealDisk");
+            mftStartByte = fs.getMftStartLcn() * fs.getClusterSize();
+            mirrStartByte = fs.getMftMirrStartLcn() * fs.getClusterSize();
+
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.createDirectory(L"\\Important")), "create \\Important");
+            size_t w = 0;
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.writeFile(L"\\Important\\critical.bin", L"", 0, userPayload, w)),
+                        "write critical 24 KiB payload");
+            fs.setVolumeLabel(L"MIRROR_HEAL_V2");
+            fs.unmount();
+        }
+
+        auto& raw = dev->getRawStorage();
+        // Snapshot exact raw primary MFT records 0..3 (4096 bytes) and verify $MFTMirr matches bit-for-bit!
+        const std::vector<uint8_t> goldenMft0to3(
+            raw.begin() + static_cast<ptrdiff_t>(mftStartByte),
+            raw.begin() + static_cast<ptrdiff_t>(mftStartByte + 4u * titanntfs::MFT_RECORD_SIZE));
+        const std::vector<uint8_t> mirrorMft0to3(
+            raw.begin() + static_cast<ptrdiff_t>(mirrStartByte),
+            raw.begin() + static_cast<ptrdiff_t>(mirrStartByte + 4u * titanntfs::MFT_RECORD_SIZE));
+        ASSERT_TRUE(goldenMft0to3 == mirrorMft0to3,
+                    "primary MFT records 0..3 must match $MFTMirr bit-for-bit before corruption");
+
+        // Simultaneously corrupt ALL FOUR primary MFT records 0..3 in distinct ways!
+        const uint32_t baadMagic = titanntfs::NTFS_BAAD_SIGNATURE;
+        // Record #0 ($MFT): "BAAD" magic + damaged interior
+        std::memcpy(raw.data() + mftStartByte + 0u * 1024u, &baadMagic, sizeof(baadMagic));
+        raw[static_cast<size_t>(mftStartByte + 0u * 1024u + 128u)] ^= 0xFFu;
+        // Record #1 ($MFTMirr): Sector 0 USN fixup word mismatch
+        raw[static_cast<size_t>(mftStartByte + 1u * 1024u + 510u)] ^= 0xFFu;
+        // Record #2 ($LogFile): "BAAD" magic + zeroed attributes
+        std::memcpy(raw.data() + mftStartByte + 2u * 1024u, &baadMagic, sizeof(baadMagic));
+        std::memset(raw.data() + mftStartByte + 2u * 1024u + 56u, 0, 256);
+        // Record #3 ($Volume): Sector 1 USN fixup word mismatch
+        raw[static_cast<size_t>(mftStartByte + 3u * 1024u + 1022u)] ^= 0x5Au;
+
+        // Cold mount MUST succeed via $MFTMirr fallback across records 0, 2, 3!
+        {
+            titanntfs::NtfsFileSystem fs;
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.mount(dev)),
+                        "mount must succeed via $MFTMirr fallback when primary MFT records 0..3 are ALL corrupted");
+            ASSERT_TRUE(fs.getVolumeLabel() == L"MIRROR_HEAL_V2",
+                        "volume label must be recovered from $MFTMirr #3");
+
+            // Scrub read-only: MUST detect ALL FOUR corrupted primary records {0, 1, 2, 3}!
+            std::vector<uint64_t> corrupted;
+            fs.scrubMftRecords(corrupted, false);
+            for (uint64_t r = 0; r < 4; ++r) {
+                ASSERT_TRUE(std::find(corrupted.begin(), corrupted.end(), r) != corrupted.end(),
+                            "scrubMftRecords must detect corruption on primary MFT record #" + std::to_string(r));
+            }
+
+            // Scrub with repair=true: MUST restore all four records 0..3 bit-exact from $MFTMirr!
+            fs.scrubMftRecords(corrupted, true);
+            for (uint64_t r = 0; r < 4; ++r) {
+                ASSERT_TRUE(std::find(corrupted.begin(), corrupted.end(), r) != corrupted.end(),
+                            "scrubMftRecords(repair=true) must report repair of MFT record #" + std::to_string(r));
+            }
+            fs.unmount();
+        }
+
+        // Verify raw on-disk primary MFT records 0..3 are 100% BIT-EXACT match with pre-corruption snapshot!
+        const std::vector<uint8_t> repairedMft0to3(
+            raw.begin() + static_cast<ptrdiff_t>(mftStartByte),
+            raw.begin() + static_cast<ptrdiff_t>(mftStartByte + 4u * titanntfs::MFT_RECORD_SIZE));
+        ASSERT_TRUE(repairedMft0to3 == goldenMft0to3,
+                    "repaired primary MFT records 0..3 must match pre-corruption snapshot BIT-FOR-BIT (4096/4096 bytes)");
+
+        // Cold remount again and verify 0 errors & intact user data
+        {
+            titanntfs::NtfsFileSystem fs;
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.mount(dev)), "cold remount after $MFTMirr bit-exact repair must succeed");
+            ASSERT_TRUE(fs.getVolumeLabel() == L"MIRROR_HEAL_V2", "repaired primary $Volume label intact");
+            std::vector<uint64_t> corrupted;
+            fs.scrubMftRecords(corrupted, false);
+            ASSERT_TRUE(corrupted.empty(), "post-repair scrubMftRecords must report 0 errors");
+
+            std::vector<uint8_t> rb(userPayload.size(), 0);
+            size_t r = 0;
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.readFile(L"\\Important\\critical.bin", L"", 0, rb, r)) && rb == userPayload,
+                        "user payload intact bit-for-bit after full MFT 0..3 self-heal");
+            fs.unmount();
+        }
+
+        // Also test clearing MFT_RECORD_IN_USE flag on primary MFT #3 (keeping valid FILE magic & valid USA)
+        {
+            std::vector<uint8_t> rec3(raw.begin() + static_cast<ptrdiff_t>(mftStartByte + 3u * 1024u),
+                                      raw.begin() + static_cast<ptrdiff_t>(mftStartByte + 4u * 1024u));
+            ASSERT_TRUE(titanntfs::UsaEngine::verifyFixups(rec3.data(), 1024, 512), "unseal rec3");
+            titanntfs::MftRecordHeader h3{};
+            std::memcpy(&h3, rec3.data(), sizeof(h3));
+            h3.flags = 0; // Corrupt: clear MFT_RECORD_IN_USE on system record #3!
+            std::memcpy(rec3.data(), &h3, sizeof(h3));
+            ASSERT_TRUE(titanntfs::UsaEngine::generateFixups(rec3.data(), 1024, 0x3333, 512), "reseal rec3");
+            std::memcpy(raw.data() + mftStartByte + 3u * 1024u, rec3.data(), 1024);
+
+            titanntfs::NtfsFileSystem fs;
+            ASSERT_TRUE(titanntfs::IsSuccess(fs.mount(dev)), "mount with cleared IN_USE on MFT #3");
+            std::vector<uint64_t> corrupted;
+            fs.scrubMftRecords(corrupted, false);
+            ASSERT_TRUE(std::find(corrupted.begin(), corrupted.end(), 3u) != corrupted.end(),
+                        "scrubMftRecords must detect cleared MFT_RECORD_IN_USE on system record #3");
+            fs.scrubMftRecords(corrupted, true);
+            const std::vector<uint8_t> healed3(raw.begin() + static_cast<ptrdiff_t>(mftStartByte + 3u * 1024u),
+                                               raw.begin() + static_cast<ptrdiff_t>(mftStartByte + 4u * 1024u));
+            const std::vector<uint8_t> golden3(goldenMft0to3.begin() + 3 * 1024, goldenMft0to3.begin() + 4 * 1024);
+            ASSERT_TRUE(healed3 == golden3, "MFT #3 restored bit-exact from $MFTMirr after IN_USE flag corruption");
+        }
+    }
+
+    std::cout << "    [PASS] Corrupted USA fixup (BAAD / USN mismatch) & $MFTMirr bit-exact self-heal stress verified\n";
+}
+
 int main() {
     std::cout << "========================================================\n"
               << "TitanNTFS Clean-Room Verification Suite\n"
@@ -930,6 +1807,9 @@ int main() {
     Test_Cold_Remount_Persistence();
     Test_OnDisk_BitRot_Scrub_And_MftMirr_Repair();
     Test_Gpt_And_MicaNT_Interop();
+    Test_Wave9_Fragmented_RunList_And_Fuzz();
+    Test_Wave9_I30_BTree_Split_Merge_Reclaim_Stress();
+    Test_Wave9_Usa_BAAD_And_MftMirr_SelfHeal_Stress();
 
     std::cout << "========================================================\n"
               << "[+] All TitanNTFS unit tests passed successfully (100% Green)\n"
